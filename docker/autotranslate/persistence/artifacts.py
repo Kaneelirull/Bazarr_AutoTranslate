@@ -301,6 +301,8 @@ class ArtifactsRepositoryMixin:
     def protected_artifact_paths(self) -> set[Path]:
         """Paths retention must preserve for nonterminal durable work."""
         queries = (
+            """SELECT candidate_path AS path FROM ai_review_jobs WHERE state IN ('queued','active')
+               UNION SELECT source_path FROM ai_review_jobs WHERE state IN ('queued','active')""",
             """SELECT candidate_path AS path FROM subtitle_publications WHERE state IN ('pending','published','manual_review')
                UNION SELECT source_path FROM subtitle_publications WHERE state IN ('pending','published','manual_review')""",
             """

@@ -148,6 +148,8 @@ class Config:
     ollama_think: bool
     ai_format_retries: int
     ai_job_retries: int
+    ai_review_mode: str
+    ai_review_languages: frozenset[str]
 
     @classmethod
     def from_env(cls, values: Mapping[str, str] | None = None) -> "Config":
@@ -174,6 +176,15 @@ class Config:
         maintenance_workers = _integer(env, "MAINTENANCE_WORKERS", 4, 1)
         if maintenance_workers > 32:
             raise ConfigError("MAINTENANCE_WORKERS must be between 1 and 32")
+        ai_review_mode = env.get("AI_REVIEW_MODE", "off").strip().lower()
+        if ai_review_mode not in {"off", "shadow", "auto"}:
+            raise ConfigError("AI_REVIEW_MODE must be off, shadow, or auto")
+        ai_review_languages = frozenset(
+            value.strip().lower() for value in env.get("AI_REVIEW_LANGUAGES", "").split(",")
+            if value.strip()
+        )
+        if ai_review_languages - {"et", "sv"}:
+            raise ConfigError("AI_REVIEW_LANGUAGES supports et and sv")
         return cls(
             bazarr_url=_url(_required(env, "BAZARR_URL")),
             bazarr_api_key=_required(env, "BAZARR_API_KEY"),
@@ -269,4 +280,6 @@ class Config:
             ollama_think=_boolean(env, "OLLAMA_THINK", True),
             ai_format_retries=_integer(env, "AI_FORMAT_RETRIES", 3, 0),
             ai_job_retries=_integer(env, "AI_JOB_RETRIES", 3, 0),
+            ai_review_mode=ai_review_mode,
+            ai_review_languages=ai_review_languages,
         )

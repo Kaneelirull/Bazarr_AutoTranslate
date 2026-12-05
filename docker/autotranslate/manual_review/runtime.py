@@ -4,7 +4,7 @@ from ..composition import runtime as _runtime
 from . import ManualReviewService, RecheckResult
 
 
-def _manual_review_validate(plan: dict, source_path, target_path, media_path) -> RecheckResult:
+def _manual_review_validate(plan: dict, source_path, target_path, media_path, *, ai_approvals=()) -> RecheckResult:
     from ..subtitles.foundation import (
         ValidationIssue,
         ValidationReport,
@@ -21,7 +21,8 @@ def _manual_review_validate(plan: dict, source_path, target_path, media_path) ->
     if source_path is not None:
         report = validate_subtitle_pair(
             source_path, target_path, detector, target_language,
-            target_lang=plan["targetLanguage"], **_runtime._validation_kwargs(plan),
+            target_lang=plan["targetLanguage"], ai_approved_cue_findings=ai_approvals,
+            **_runtime._validation_kwargs(plan),
         )
         mode = "source-aware"
     else:
@@ -153,17 +154,20 @@ def _resolve_manual_media(_plan: dict, target_path):
 
 
 def build_manual_review_service(state_store) -> ManualReviewService:
-    from .ai_approval import AISettings, AITriageEngine
+    from .ai_approval import AISettings
+    from .evaluator import ReviewEvaluator
+    from .recovery import ReviewRecovery
+    from .worker import AIReviewWorker
 
-    ai_engine = AITriageEngine(state_store, AISettings(
+    settings = AISettings(
         url=_runtime.OLLAMA_URL,
         model=_runtime.OLLAMA_MODEL,
         num_ctx=_runtime.OLLAMA_NUM_CTX,
         think=_runtime.OLLAMA_THINK,
         format_retries=_runtime.AI_FORMAT_RETRIES,
         job_retries=_runtime.AI_JOB_RETRIES,
-    ))
-    return ManualReviewService(
+    )
+    service = ManualReviewService(
         state_store,
         managed_roots=[*_runtime.CLEANUP_ROOTS, state_store.path.parent / 'recovery'],
         quarantine_root=_runtime.CLEANUP_QUARANTINE_DIR,
@@ -179,8 +183,20 @@ def build_manual_review_service(state_store) -> ManualReviewService:
         actions_enabled=_runtime.STATUS_MANUAL_ACTIONS_ENABLED,
         emit=print,
         inspect_cues=_inspect_review_cues,
-        ai_triage_engine=ai_engine,
     )
+    service.ai_review_worker = AIReviewWorker(
+        state_store, ReviewEvaluator(settings), ReviewRecovery(service, _manual_review_validate),
+        mode=_runtime.AI_REVIEW_MODE, languages=_runtime.AI_REVIEW_LANGUAGES,
+        retry_limit=_runtime.REGENERATION_MAX_ATTEMPTS,
+    )
+    return service
+
+
+def hold_candidate_for_review(state, plan_id, reason):
+    state.hold_retry_for_review(plan_id, reason)
+    service = _runtime._manual_review_service
+    if service is not None and service.ai_review_worker is not None:
+        service.ai_review_worker.enqueue(plan_id)
 
 
 def _inspect_review_cues(plan, source, candidate, pairs):
@@ -217,4 +233,5 @@ def _inspect_review_cues(plan, source, candidate, pairs):
     return output
 
 
-EXPORTS = {"build_manual_review_service": build_manual_review_service}
+EXPORTS = {"build_manual_review_service": build_manual_review_service,
+           "hold_candidate_for_review": hold_candidate_for_review}

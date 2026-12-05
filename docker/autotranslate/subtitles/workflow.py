@@ -1622,7 +1622,7 @@ def _schedule_validation_retry(*, report, action: str, source_path: str, source_
         if candidate:
             state_store.set_retry_candidate(plan['id'], *candidate)
         if getattr(report, 'manual_review', False):
-            state_store.hold_retry_for_review(plan['id'], 'unresolved_cues')
+            _runtime.hold_candidate_for_review(state_store, plan['id'], 'unresolved_cues')
         publication = state_store.publication_for_target(target_path)
         if publication:
             state_store.set_retry_candidate(plan['id'], publication['candidate_path'], publication['candidate_hash'])
@@ -1774,10 +1774,16 @@ def _validate_translated_file(source_path: str, target_path: str, source_lang: s
     source_aligned = recorded_source_aligned
     effective_origin = 'lingarr' if source_aligned else origin if origin != 'lingarr' else None
     prepared_mode = 'source-aware' if source_aligned else 'target-only'
-    if prepared_reusable and prepared_analysis.validation_mode == prepared_mode:
+    ai_findings = ()
+    if source_aligned:
+        from ..manual_review.evaluator import POLICY_VERSION
+        ai_findings = _runtime._get_validation_state().ai_review_validation_findings(
+            target_path, source_hash, expected_target_hash, _runtime.OLLAMA_MODEL,
+            POLICY_VERSION, _runtime._VALIDATION_CONFIG_FINGERPRINT)
+    if prepared_reusable and prepared_analysis.validation_mode == prepared_mode and not ai_findings:
         report = prepared_analysis.report
     elif source_aligned:
-        report = validate_subtitle_pair(_runtime.Path(source_path), _runtime.Path(target_path), detector, target_language, target_lang=target_lang, **_runtime._validation_kwargs(identity))
+        report = validate_subtitle_pair(_runtime.Path(source_path), _runtime.Path(target_path), detector, target_language, target_lang=target_lang, ai_approved_cue_findings=ai_findings, **_runtime._validation_kwargs(identity))
     else:
         report = validate_subtitle_without_source(_runtime.Path(target_path), detector, target_language, target_lang=target_lang, **_runtime._validation_kwargs(identity))
     completeness = (
@@ -1794,7 +1800,7 @@ def _validate_translated_file(source_path: str, target_path: str, source_lang: s
             return ('repair-deferred', report)
         return ('valid-warning', report)
     if report.valid:
-        if _runtime.CLEANUP_FORMAT_REPAIR_ENABLED and source_aligned:
+        if _runtime.CLEANUP_FORMAT_REPAIR_ENABLED and source_aligned and not ai_findings:
             recovery = recover_subtitle_pair(source_path, target_path)
             if recovery.safe and recovery.changed and (recovery.raw is not None):
                 candidate = _runtime._write_recovery_candidate(target_path, recovery.raw, same_directory=False)

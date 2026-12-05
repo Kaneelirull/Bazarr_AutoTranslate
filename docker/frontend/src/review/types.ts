@@ -1,13 +1,21 @@
 export type ReviewActionName = "recheck" | "queue_retry" | "dismiss" | "approve_name" | "revoke_name" | "reopen";
 
+export type AIReview = {
+  state: "queued" | "active" | "done";
+  action: string | null;
+  attempts: number;
+  result: { reason?: string; unresolvedCueIds?: number[]; repairedCueIds?: number[] };
+};
+
 export type ReviewCue = {
   cueNumber: number; timestamp: string; sourceText: string; targetText: string;
   sourceCueHash: string; targetCueHash: string; reason: string; rules: string[]; canApproveName: boolean; canApproveCue: boolean;
   decision?: "approve" | "retry" | null; rememberPhrase?: boolean;
-  ai_triage?: { verdict: "approve" | "retry"; confidence: number; reason: string; model: string; generated_at: number } | null;
+  ai_triage?: { verdict: "approve" | "retry" | "uncertain"; confidence: number; reason: string; model: string; generated_at?: number } | null;
   context: Array<{ cueNumber: number; sourceText: string; targetText: string }>;
 };
 export type CueReviewPayload = {
+  aiReview?: AIReview;
   planId: number; expectedUpdatedAt: number; sourceHash: string; candidateHash: string;
   approvalRevision: number; scope: string; sourceLanguage: string; targetLanguage: string;
   decisionRevision: number; decisionCounts: { approved: number; retry: number; undecided: number };
@@ -38,6 +46,7 @@ export type ReviewHistory = {
 };
 
 export type ReviewItem = {
+  aiReview?: AIReview;
   id: number;
   itemId?: number;
   itemType?: string;
@@ -73,6 +82,7 @@ export type ReviewItem = {
 };
 
 export type ReviewPayload = {
+  aiReview?: { manualPer100: number; retranslations: number; oldestPendingSeconds: number; ollamaWaiting: number };
   counts?: { needsAttention?: number; manuallyQueued?: number; resolved?: number; dismissed?: number };
   items?: ReviewItem[];
   pagination?: { page?: number; pageSize?: number; total?: number };

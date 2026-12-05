@@ -14,6 +14,7 @@ from .maintenance_cache import MaintenanceCacheRepositoryMixin
 from .names import NamesRepositoryMixin
 from .publications import PublicationsRepositoryMixin
 from .cue_decisions import CueDecisionsRepositoryMixin
+from .ai_review import AIReviewRepositoryMixin
 
 
 class StateStore(
@@ -29,6 +30,7 @@ class StateStore(
     NamesRepositoryMixin,
     PublicationsRepositoryMixin,
     CueDecisionsRepositoryMixin,
+    AIReviewRepositoryMixin,
     DatabaseState,
 ):
     """Package-owned aggregate composed from focused SQLite repositories."""

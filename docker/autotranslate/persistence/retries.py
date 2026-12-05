@@ -567,6 +567,8 @@ class RetriesRepositoryMixin:
         with self._lock:
             holds = self._connection.execute('SELECT * FROM recovery_review_holds').fetchall()
         for hold in holds:
+            if hold['policy_key'] == 'ai-review-paused':
+                continue
             plan = self.retry_plan(hold['retry_plan_id'])
             if plan and plan['state'] == 'regeneration_waiting' and plan.get('lastDeferralClass') == 'manual_review' and self.recovery_policy_key(plan) != hold['policy_key'] and not self.publication_for_target(plan.get('targetPath')):
                 with self._transaction() as db:
