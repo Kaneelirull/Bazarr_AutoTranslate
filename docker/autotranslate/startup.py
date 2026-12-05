@@ -264,6 +264,7 @@ def main(config=None) -> int:
     recovered_trials = state_store.recover_abandoned_circuit_trials(max_age_seconds=0)
     reconciled_trials = _runtime._reconcile_circuit_trial_leases(state_store)
     _runtime._manual_review_service = _runtime.build_manual_review_service(state_store)
+    _runtime._manual_review_service.ai_review_worker.start()
     pending_manual_scans = _runtime._manual_review_service.dispatch_pending_scans(limit=10)
     backfilled_retry_sizes = _runtime._backfill_retry_sizes_parallel(state_store)
     print(f'[CYCLE] Restored completed-cycle sequence {_runtime._completed_cycle}; released {recovered_claims} orphaned retry claim(s); re-enabled {recovered_end_cycle_repairs} stale end-cycle repair(s); persisted {recovered_repairs} repair job(s) for restart; reactivated {reactivated_manual_reviews} changed manual review(s); reconciled {reconciled_retry_claims} submitted retry claim(s); released {recovered_trials} unbound circuit trial(s); reconciled {reconciled_trials} bound circuit trial(s); backfilled {backfilled_retry_sizes} retry size(s); trusted {backfilled_source_readiness} proven source hash(es); dispatched {pending_manual_scans["dispatched"]}/{pending_manual_scans["examined"]} pending manual scan(s)')

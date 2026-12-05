@@ -714,6 +714,34 @@ class MigrationsRepositoryMixin:
                     "ALTER TABLE manual_review_cue_decisions ADD COLUMN ai_model TEXT"
                 )
             self._migration_checkpoint("ai_triage_suggestions")
+            self._execute_migration_script(db, """
+                CREATE TABLE IF NOT EXISTS ai_review_jobs (
+                    id INTEGER PRIMARY KEY,
+                    plan_id INTEGER NOT NULL REFERENCES retry_plans(id) ON DELETE CASCADE,
+                    source_hash TEXT NOT NULL, candidate_hash TEXT NOT NULL,
+                    source_path TEXT NOT NULL, candidate_path TEXT NOT NULL,
+                    model TEXT NOT NULL, policy TEXT NOT NULL, intent TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'queued',
+                    plan_revision REAL NOT NULL, human_revision INTEGER NOT NULL,
+                    destination_hash TEXT, destination_snapshotted INTEGER NOT NULL DEFAULT 0,
+                    request_id TEXT UNIQUE, backlog INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                    due_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    repair_started INTEGER NOT NULL DEFAULT 0,
+                    action TEXT, result_json TEXT NOT NULL DEFAULT '{}',
+                    UNIQUE(plan_id, source_hash, candidate_hash, model, policy, intent, plan_revision)
+                );
+                CREATE INDEX IF NOT EXISTS idx_ai_review_due ON ai_review_jobs(state, due_at, id);
+                CREATE TABLE IF NOT EXISTS ai_review_backlog_cycle (cycle INTEGER PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS ai_review_retranslations (
+                    job_id INTEGER PRIMARY KEY REFERENCES ai_review_jobs(id) ON DELETE CASCADE,
+                    item_type TEXT NOT NULL, item_id INTEGER NOT NULL, target_language TEXT NOT NULL,
+                    source_hash TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ai_review_retry_budget ON ai_review_retranslations(
+                    item_type, item_id, target_language, source_hash);
+            """)
+            self._migration_checkpoint("automatic_ai_review")
             migration_names = {
                 9: "maintenance history and migration ledger",
                 10: "durable repairs and cue recovery",
@@ -727,6 +755,7 @@ class MigrationsRepositoryMixin:
                 18: "durable publication and scoped name approvals",
                 19: "durable manual review cue decisions",
                 20: "AI-assisted manual review suggestions",
+                21: "Durable AI review and recovery",
             }
             timestamp = time.time()
             for version, name in migration_names.items():

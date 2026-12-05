@@ -33,17 +33,27 @@ class CueReviewMixin:
                                       'action': 'queue_retry'}]
                 if self.hash_file(source) != source_hash or self.hash_file(candidate) != candidate_hash:
                     raise ManualReviewConflict('review files changed')
-        page_size = max(1, min(100, int(page_size)))
-        last_page = max(1, (len(cues) + page_size - 1) // page_size)
-        page = min(max(1, int(page)), last_page)
         saved = {int(value['cue_number']): value for value in decision_snapshot['decisions']
                  if value['source_hash'] == source_hash and value['candidate_hash'] == candidate_hash}
         ai_suggestions = self.repository.ai_triage_snapshot(plan_id, source_hash, candidate_hash)
+        ai_review = self.repository.latest_ai_review(plan_id, candidate_hash) if self.ai_review_worker and candidate_hash else None
+        if ai_review:
+            unresolved = set(ai_review["result"].get("unresolvedCueIds", []))
+            cues.sort(key=lambda cue: int(cue["cueNumber"]) not in unresolved)
+            for value in ai_review["result"].get("verdicts", []):
+                ai_suggestions[value["cueNumber"]] = {
+                    **value, "verdict": {"accept": "approve", "retry_cue": "retry"}.get(
+                        value["verdict"], "uncertain"), "model": ai_review["model"],
+                }
         for cue in cues:
             decision = saved.get(int(cue['cueNumber']))
             cue['decision'] = decision['decision'] if decision else None
             cue['rememberPhrase'] = bool(decision and decision['rememberPhrase'])
             cue['ai_triage'] = ai_suggestions.get(int(cue['cueNumber']))
+        page_size = max(1, min(100, int(page_size)))
+        last_page = max(1, (len(cues) + page_size - 1) // page_size)
+        page = min(max(1, int(page)), last_page)
+        auto_active = self.ai_review_worker and self.repository.ai_review_active(plan)
         return {'planId': plan_id, 'expectedUpdatedAt': plan['updatedAt'],
                 'sourceHash': source_hash, 'candidateHash': candidate_hash,
                 'approvalRevision': snapshot['revision'], 'scope': snapshot['scope'],
@@ -54,6 +64,7 @@ class CueReviewMixin:
                     'undecided': sum(not c.get('decision') for c in cues),
                 },
                 'fileFindings': file_findings,
+                **({'aiReview': ai_review} if ai_review else {}),
                 'sourceLanguage': snapshot['sourceLanguage'], 'targetLanguage': snapshot['targetLanguage'],
                 'items': cues[(page - 1) * page_size:page * page_size],
                 'pagination': {'page': page, 'pageSize': page_size, 'total': len(cues)},
@@ -61,7 +72,7 @@ class CueReviewMixin:
                               for a in snapshot['approvals']],
                 'candidateAvailable': available,
                 'unavailableReason': None if available else 'Source or retained candidate is unavailable.',
-                'actionsEnabled': available and self.actions_enabled and self._status(plan) == 'needs_attention'}
+                'actionsEnabled': available and self.actions_enabled and not auto_active and self._status(plan) == 'needs_attention'}
 
     def perform_cue_action(self, plan_id: int, payload: dict) -> tuple[int, dict]:
         from .service import ManualReviewConflict, ManualReviewNotFound
@@ -92,6 +103,14 @@ class CueReviewMixin:
                 raise self._translate_repository_error(exc) from exc
             self._notify_change(current)
             return 200, {'outcome': 'reopened', 'item': self._public_item(current)}
+        if action == 'ai_triage' and self.ai_review_worker is not None:
+            if (plan['updatedAt'] != payload.get('expectedUpdatedAt')
+                    or plan.get('sourceHash') != payload.get('sourceHash')
+                    or plan.get('failedOutputHash') != payload.get('candidateHash')
+                    or self.repository.cue_decision_snapshot(plan)['revision'] != payload.get('decisionRevision')
+                    or not self.ai_review_worker.enqueue(plan_id, request_id=request_id)):
+                raise ManualReviewConflict('review cannot be queued for AI')
+            return 202, {'outcome': 'ai_queued', 'item': self._public_item(plan)}
         detail = self.review_cues(plan_id, 1, 100)
         if action == 'finish_review' and detail.get('fileFindings'):
             raise ManualReviewConflict('file-level recovery is required')

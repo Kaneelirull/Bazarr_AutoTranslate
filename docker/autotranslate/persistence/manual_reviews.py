@@ -63,6 +63,9 @@ class ManualReviewsRepositoryMixin:
                 'accepted_after_manual_recheck', 'accepted_after_retry',
                 'accepted_after_donor_recovery', 'superseded'
             ) THEN 'resolved'
+            WHEN EXISTS (SELECT 1 FROM ai_review_jobs ai WHERE ai.plan_id={alias}.id
+                AND ai.plan_revision={alias}.updated_at AND ai.intent='auto'
+                AND ai.state IN ('queued','active')) THEN 'manually_queued'
             WHEN {alias}.state='regeneration_waiting'
              AND {alias}.last_deferral_class='manual_review'
                 THEN 'needs_attention'

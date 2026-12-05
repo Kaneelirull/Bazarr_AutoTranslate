@@ -302,3 +302,12 @@ docker compose down
 ```
 
 The container handles termination signals and finishes active work before stopping.
+# AI-first subtitle review
+
+Set `AI_REVIEW_MODE=shadow` to collect assessments while leaving recovery decisions with the operator. Set `AI_REVIEW_MODE=auto` and `AI_REVIEW_LANGUAGES=et,sv` only after qualifying those languages for the configured model and policy. Languages omitted from the allowlist are assessed in shadow mode. The upgrade default is `off`; **Ask AI for suggestions** still queues an advisory assessment.
+
+The worker reviews retained candidates, uses the existing Lingarr recovery scheduler, and queues validated candidates through the existing publication journal. Manual Review puts unresolved cues first. The status API exposes queue age, escalations per 100 jobs, retranslation counts, and Ollama delays. Switching to shadow pauses new automatic actions and pending AI publications. Restart after changing environment variables.
+
+To sample an existing validator-passing pair without editing files or the database, run `python -m autotranslate.manual_review.qualification --sample SOURCE.srt TARGET.srt --target-language et` from the Docker source directory. Use `--target-language sv` for Swedish and pass `--ollama-url` and `--ollama-model` for the evaluator under test.
+
+Before enabling automatic review, replay retained files in an isolated stack with copies of the subtitles and mark the original and final output for material errors. Include copied dialogue, omissions, mistranslations, names, and structural defects. Keep all episodes of a series in the same split. Include a read-only sample of validator-passing files. Run `python -m autotranslate.manual_review.qualification manifest.json` from the Docker source directory. Use a manifest with top-level `model`, `policy` (`subtitle-review-v1`), and `files`. Each file needs `fileId`, `seriesId`, `targetLanguage`, `split` (`tuning`, `held_out`, or `validator_sample`), `originalAcceptable` (human boolean), `outcome` (`accepted` or `manual`), `publishedAcceptable` (human boolean for accepted files), `sentToWholeFileRetry` (boolean), and `seconds`. Repeat qualification whenever the model or decision policy changes.

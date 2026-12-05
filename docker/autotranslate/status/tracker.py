@@ -1064,6 +1064,7 @@ class StatusTracker:
         completed_cycle: int | None = None,
         retry_max_attempts: int | None = None,
         recovery: dict | None = None,
+        ai_review: dict | None = None,
     ) -> None:
         with self._lock:
             self._service["timing"] = timing
@@ -1098,6 +1099,8 @@ class StatusTracker:
                 self._service["retryMaxAttempts"] = max(0, int(retry_max_attempts))
             if recovery is not None:
                 self._service["recoveryDiagnostics"] = recovery
+            if ai_review is not None:
+                self._service["aiReview"] = ai_review
             self._write_snapshot_locked()
 
     def _write_snapshot_locked(self) -> None:

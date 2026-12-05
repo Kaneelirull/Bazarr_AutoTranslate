@@ -57,8 +57,9 @@ _UNIX_PATH_RE = re.compile(r"(?<!\w)/(?:media|config)/[^\s,;]+")
 _SECRET_RE = re.compile(r"(?i)(api[-_ ]?key|authorization)(\s*[:=]\s*)\S+")
 _SAFE_CODE_RE = re.compile(r"[a-z][a-z0-9_:-]{0,79}")
 _SAFE_ACTIONS = {"recheck", "queue_retry", "dismiss", "bazarr_scan", "approve_name", "revoke_name",
-                 "approve_cue", "retry_cue", "clear_cue_decision", "finish_review", "reopen", "ai_triage"}
+                 "approve_cue", "retry_cue", "clear_cue_decision", "finish_review", "reopen", "ai_triage", "ai_review"}
 _SAFE_OUTCOMES = {"invalid", "resolved", "queued", "dismissed", "pending", "failed", "dispatched", "saved", "cleared", "reopened", "suggested"}
+_SAFE_OUTCOMES.update({"advisory", "shadow", "manual", "regenerate", "publish", "retry_budget_exhausted"})
 _SAFE_DETAIL_KEYS = {
     "validationResult", "validationMode", "issueRules", "observationCount",
     "sourceAvailable", "targetAvailable", "artifactAvailable", "mediaAvailable",
@@ -182,6 +183,7 @@ class ManualReviewService(CueReviewMixin):
         self.emit = emit
         self.inspect_cues = inspect_cues
         self.ai_triage_engine = ai_triage_engine
+        self.ai_review_worker = None
 
     def _default_validation_record(
         self, plan: dict, result: RecheckResult,
@@ -311,6 +313,9 @@ class ManualReviewService(CueReviewMixin):
         artifact, artifact_relative, artifact_reason = self._managed_path_status(plan.get("artifactPath"))
         media, media_relative, media_reason = self._media_path(plan, target)
         status = self._status(plan)
+        ai_review = self.repository.latest_ai_review(int(plan["id"])) if self.ai_review_worker else None
+        if status == "needs_attention" and self.ai_review_worker and self.repository.ai_review_active(plan):
+            status = "manually_queued"
         raw_actions = actions if actions is not None else self.repository.manual_review_actions(int(plan["id"]))
         actions = [self._public_action(action) for action in raw_actions]
         if action_count is None:
@@ -341,6 +346,7 @@ class ManualReviewService(CueReviewMixin):
         allowed = ["recheck", "queue_retry", "dismiss"] if status == "needs_attention" else (["reopen"] if status == "dismissed" else [])
         return {
             "id": int(plan["id"]),
+            **({"aiReview": ai_review} if ai_review else {}),
             "media": identity,
             "itemType": plan.get("itemType"),
             "itemId": plan.get("itemId"),
@@ -409,6 +415,7 @@ class ManualReviewService(CueReviewMixin):
         ]
         counts = page_data["counts"]
         return {
+            **({"aiReview": self.repository.ai_review_diagnostics()} if self.ai_review_worker else {}),
             "counts": {
                 "needsAttention": counts["needs_attention"],
                 "manuallyQueued": counts["manually_queued"],

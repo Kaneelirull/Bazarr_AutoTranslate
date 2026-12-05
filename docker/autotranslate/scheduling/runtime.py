@@ -133,7 +133,9 @@ def _run_quarantine_recovery_job(job: dict, stats: dict | None=None) -> bool:
             candidate.update({'artifactPath': str(temp), 'targetHash': file_sha256(temp), 'cueSignatures': source_cue_signatures(source_path), 'report': report})
             candidates.append(candidate)
         retained_path = plan.get('artifactPath')
-        if retained_path and _runtime._file_hash_or_none(retained_path) == plan.get('failedOutputHash'):
+        rejected = state.rejected_ai_candidate_hashes(plan['id'])
+        if (retained_path and plan.get('failedOutputHash') not in rejected
+                and _runtime._file_hash_or_none(retained_path) == plan.get('failedOutputHash')):
             recovery = recover_subtitle_pair(source_path, retained_path)
             if recovery.safe and recovery.raw:
                 temp = _runtime._write_recovery_candidate(target_path, recovery.raw, same_directory=False)
@@ -187,7 +189,7 @@ def _run_quarantine_recovery_job(job: dict, stats: dict | None=None) -> bool:
             if not repair.success:
                 _persist_ensemble_cues(plan, repair, source_cues)
                 if repair.manual_review or any(i.rule == 'ambiguous_copied_source' for i in repair.report.issues):
-                    state.hold_retry_for_review(plan['id'], 'unresolved_cues')
+                    _runtime.hold_candidate_for_review(state, plan['id'], 'unresolved_cues')
                 state.transition_repair_job(job['id'], 'completed', error_code='ensemble_partial' if repair.repaired_cues else 'ensemble_no_progress', expected_states=('active',))
                 print(f"[ENSEMBLE] Partial recovery for plan {plan['id']}; canonical target remains absent and regeneration stays queued")
                 _runtime._status_transition(plan['itemType'], plan['itemId'], plan['targetLanguage'], 'deferred', reason='partial quarantine recovery persisted; regeneration retained', details={'quarantineAttemptIds': attempt_ids, 'unresolvedCues': len(repair.unresolved_cues)})
@@ -201,7 +203,7 @@ def _run_quarantine_recovery_job(job: dict, stats: dict | None=None) -> bool:
         completeness = _runtime._evaluate_completeness(publish_candidate, duration)
         _runtime._add_completeness_issue(final_report, completeness)
         if not final_report.valid:
-            state.hold_retry_for_review(plan['id'], 'candidate_completeness')
+            _runtime.hold_candidate_for_review(state, plan['id'], 'candidate_completeness')
             return False
         with _runtime._target_repair_lock(target_path):
             if _runtime._file_hash_or_none(source_path) != plan['sourceHash'] or _runtime.os.path.exists(target_path):
@@ -282,19 +284,41 @@ def _resume_publications(stats: dict) -> None:
         if record['eligible_cycle'] > _runtime._completed_cycle:
             continue
         with _runtime._target_repair_lock(record['target_path']), _runtime._artifact_access.hold(record['source_path'], record['candidate_path'], record['target_path']), state.approval_guard():
+            current = state.publication_for_target(record['target_path'])
+            if not current or current['id'] != record['id'] or current['state'] == 'manual_review':
+                continue
             payload = record['payload']
             language = payload['targetLanguage']
             candidate = record['candidate_path']
             # A name decision or validation-policy change cannot publish stale approval.
+            ai_approvals = ()
+            automatic = payload.get('operation') == 'ai_review'
+            if automatic and record['state'] != 'published':
+                from ..manual_review.evaluator import POLICY_VERSION
+                if (payload.get('identity', {}).get('id') != plan.get('id')
+                        or _runtime.AI_REVIEW_MODE != 'auto' or language not in _runtime.AI_REVIEW_LANGUAGES
+                        or payload.get('aiModel') != _runtime.OLLAMA_MODEL
+                        or payload.get('aiPolicy') != POLICY_VERSION
+                        or payload.get('validationFingerprint') != _runtime._VALIDATION_CONFIG_FINGERPRINT
+                        or payload.get('humanRevision') != state.cue_decision_snapshot(plan)['revision']
+                        or payload.get('approvalRevision') != state.name_approval_snapshot(plan)['revision']):
+                    if plan.get('id'):
+                        state.set_retry_candidate(plan['id'], candidate, record['candidate_hash'])
+                        state.hold_retry_for_review(plan['id'], 'AI publication requires review')
+                    state.finish_publication(record['id'], 'superseded')
+                    continue
+            if automatic:
+                ai_approvals = payload.get('aiApprovals', ())
             report = validate_subtitle_pair(record['source_path'], candidate, _runtime._get_cleanup_detector(),
-                target_language_for_code(language), target_lang=language, **_runtime._validation_kwargs(plan))
+                target_language_for_code(language), target_lang=language, ai_approved_cue_findings=ai_approvals,
+                **_runtime._validation_kwargs(plan))
             video = _runtime._find_sidecar_video(_runtime.Path(record['target_path']))
             duration = _runtime._probe_media_duration(video) if video else None
             _runtime._add_completeness_issue(report, _runtime._evaluate_completeness(candidate, duration))
             if not report.valid:
                 if plan.get('id'):
                     state.set_retry_candidate(plan['id'], candidate, record['candidate_hash'])
-                    state.hold_retry_for_review(plan['id'], 'retained candidate needs validation review')
+                    _runtime.hold_candidate_for_review(state, plan['id'], 'retained candidate needs validation review')
                 state.finish_publication(record['id'], 'superseded')
                 continue
             try:
@@ -304,6 +328,9 @@ def _resume_publications(stats: dict) -> None:
                 stats['publication_deferred'] = stats.get('publication_deferred', 0) + 1
                 continue
             if not published:
+                if automatic and plan.get('id'):
+                    state.set_retry_candidate(plan['id'], candidate, record['candidate_hash'])
+                    state.hold_retry_for_review(plan['id'], 'AI publication destination changed')
                 continue
             recorded = _runtime._record_validation_result(record['target_path'], record['source_hash'], record['candidate_hash'],
                 'valid', report, origin=payload['origin'], sourcePath=record['source_path'],
@@ -336,15 +363,16 @@ def _run_quarantine_recoveries(stats: dict) -> None:
     try:
         plans = [plan for plan in state.retry_plans(include_terminal=False) if plan.get('failureClass') == 'whole_file' and plan.get('state') == 'regeneration_waiting']
         for plan in plans:
-            if plan.get('lastDeferralClass') == 'manual_review' or state.publication_for_target(plan.get('targetPath')):
+            if plan.get('lastDeferralClass') in {'manual_review', 'ai_regeneration'} or state.publication_for_target(plan.get('targetPath')):
                 continue
             if _runtime.shutdown_requested or _runtime.os.path.exists(plan.get('targetPath') or ''):
                 continue
             if _runtime._file_hash_or_none(plan.get('sourcePath')) != plan.get('sourceHash'):
                 continue
-            attempts = [attempt for attempt in state.quarantine_attempts(plan['itemType'], plan['itemId'], plan['targetLanguage']) if attempt.get('sourceHash') == plan['sourceHash']]
+            rejected = state.rejected_ai_candidate_hashes(plan['id'])
+            attempts = [attempt for attempt in state.quarantine_attempts(plan['itemType'], plan['itemId'], plan['targetLanguage']) if attempt.get('sourceHash') == plan['sourceHash'] and attempt.get('targetHash') not in rejected]
             attempt_ids = sorted({int(attempt['id']) for attempt in attempts})
-            if not attempt_ids and not plan.get('artifactPath'):
+            if not attempt_ids and (not plan.get('artifactPath') or plan.get('failedOutputHash') in rejected):
                 continue
             dedupe_key = _ensemble_key(plan, attempt_ids)
             if state.repair_job_attempted(dedupe_key):

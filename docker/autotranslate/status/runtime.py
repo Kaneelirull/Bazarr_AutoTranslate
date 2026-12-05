@@ -10,6 +10,9 @@ def _register_runtime_resources(*, state_store: _runtime.StateStore | None=None,
 
 def close_runtime_resources() -> None:
     """Close production resources once, in reverse construction order."""
+    service = _runtime._manual_review_service
+    if service is not None and service.ai_review_worker is not None:
+        service.ai_review_worker.close()
     _runtime._shutdown_repair_executor()
     maintenance_pool = _runtime._maintenance_worker_pool
     _runtime._maintenance_worker_pool = None
@@ -144,8 +147,10 @@ def _refresh_status_diagnostics() -> None:
             donor_sources = [donor.get('sourceAttempt') for attempt in attempts for donor in attempt.get('donorProvenance', []) if donor.get('sourceAttempt') is not None]
             plan['latestDonorAttempt'] = donor_sources[0] if donor_sources else None
             plan.update(_runtime._get_validation_state().recovery_summary(plan['itemType'], plan['itemId'], plan['targetLanguage']))
-            plan['manualReview'] = plan.get('lastDeferralClass') == 'manual_review'
-        _runtime._status_facade.set_diagnostics(timing={'file': file_timing, 'repair': repair_timing}, circuits=_runtime._get_validation_state().circuit_breakers(), retries=retry_plans, completed_cycle=_runtime._get_validation_state().completed_cycle(), retry_max_attempts=_runtime.REGENERATION_MAX_ATTEMPTS, recovery=_runtime._get_validation_state().diagnostic_aggregates())
+            plan['manualReview'] = (plan.get('lastDeferralClass') == 'manual_review'
+                                    and not _runtime._get_validation_state().ai_review_active(plan))
+        state = _runtime._get_validation_state()
+        _runtime._status_facade.set_diagnostics(timing={'file': file_timing, 'repair': repair_timing}, circuits=state.circuit_breakers(), retries=retry_plans, completed_cycle=state.completed_cycle(), retry_max_attempts=_runtime.REGENERATION_MAX_ATTEMPTS, recovery=state.diagnostic_aggregates(), ai_review=state.ai_review_diagnostics())
     except (OSError, _runtime.StateStoreError) as exc:
         print(f'{_runtime.YELLOW}[STATUS] Could not refresh diagnostics: {exc}{_runtime.RESET}')
 

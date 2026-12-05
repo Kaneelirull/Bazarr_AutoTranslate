@@ -219,6 +219,7 @@ export function ReviewApp({ timeZone = "UTC", pollInterval = 20_000 }: { timeZon
     />
     {loadError && <p className="review-error" role="alert">Could not refresh manual reviews. Existing data may be stale. {loadError}</p>}
     {!payload.actionsEnabled && <p className="review-notice" id="review-disabled-note" role="status">Manual actions are disabled. Review records and controls remain available in read-only form.</p>}
+    {Boolean(payload.aiReview?.ollamaWaiting) && <p className="review-notice" role="status">Ollama is unavailable. Queued assessments will retry automatically.</p>}
     <section className="review-summary" aria-label="Manual review summary" aria-live="polite">
       {[ ["Needs attention", counts.needsAttention, "tone-warning"], ["Manually queued", counts.manuallyQueued, "tone-accent"], ["Resolved", counts.resolved, "tone-success"], ["Dismissed", counts.dismissed, ""] ].map(([label, value, tone]) =>
         <span className={`review-summary-item ${tone}`} key={String(label)}><span>{label}</span><strong>{numberValue(value).toLocaleString()}</strong></span>)}
@@ -243,7 +244,7 @@ export function ReviewApp({ timeZone = "UTC", pollInterval = 20_000 }: { timeZon
           const selected = expandedIds.has(item.id), title = item.media?.title || `${item.itemType || "media"} ${item.itemId}`;
           return <button type="button" className={`review-list-item${selected ? " is-selected" : ""}`} aria-pressed={selected} key={item.id} onClick={() => {
             setExpandedIds(new Set([item.id])); const url = new URL(window.location.href); url.searchParams.set("review", String(item.id)); window.history.replaceState(null, "", url);
-          }}><span><strong>{title}</strong><small>{item.media?.episodeCode || operatorLabel(item.itemType || "media")} · {item.targetLanguage || "—"}</small></span><span className={`badge ${statusTone(item.status)}`}>{statusLabel(item.status)}</span></button>;
+          }}><span><strong>{title}</strong><small>{item.media?.episodeCode || operatorLabel(item.itemType || "media")} · {item.targetLanguage || "—"}</small></span><span className={`badge ${statusTone(item.status)}`}>{item.aiReview?.state === "active" ? "AI assessing" : item.aiReview?.state === "queued" ? "AI queued" : statusLabel(item.status)}</span></button>;
         })}</aside>
         <section className="review-selected" aria-label="Selected review">{(() => {
           const item = payload.items?.find((value) => expandedIds.has(value.id));

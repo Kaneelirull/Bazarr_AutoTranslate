@@ -23,6 +23,7 @@ def repair_subtitle_file(
     exhausted_strategies: Optional[dict[str, set[str]]] = None,
     cancellation_requested: Optional[Callable[[], bool]] = None,
     provider_enabled: bool = True,
+    selected_cue_numbers: frozenset[int] = frozenset(),
     **validation_kwargs,
 ) -> RepairResult:
     """Repair only invalid aligned cues, then atomically replace the target after full validation."""
@@ -35,11 +36,11 @@ def repair_subtitle_file(
         target_lang=target_lang,
         **validation_kwargs,
     )
-    if initial_report.valid:
+    if initial_report.valid and not selected_cue_numbers:
         return RepairResult(True, [], initial_report, "already valid", 0, [])
 
     cue_indexes = initial_report.repairable_cue_indexes
-    if not cue_indexes:
+    if not cue_indexes and not selected_cue_numbers:
         return RepairResult(False, [], initial_report, "validation failure is not safely repairable", 0, [])
 
     source_raw = read_text_best_effort(Path(source_path))
@@ -50,6 +51,12 @@ def repair_subtitle_file(
     target_cues, target_errors = parse_srt_cues(target_raw)
     if source_errors or target_errors:
         return RepairResult(False, [], initial_report, "source or target structure changed", 0, [])
+    if selected_cue_numbers:
+        cue_indexes = [index for index, cue in enumerate(source_cues) if cue.number in selected_cue_numbers]
+        if (len(source_cues) != len(target_cues) or len(cue_indexes) != len(selected_cue_numbers)
+                or any(source.number != target.number or source.timestamp != target.timestamp
+                       for source, target in zip(source_cues, target_cues))):
+            return RepairResult(False, [], initial_report, "selected cues are not aligned", 0, [])
     source_file_hash = file_sha256(source_path)
 
     candidate_cues = [SubtitleCue(cue.number, cue.timestamp, list(cue.lines)) for cue in target_cues]
@@ -575,7 +582,8 @@ def repair_subtitle_file(
         if not final_report.valid:
             return RepairResult(
                 False, repaired_numbers, final_report, final_report.summary(),
-                attempt_count, attempt_history, donor_history
+                attempt_count, attempt_history, donor_history,
+                partial_raw=render_srt_cues(candidate_cues, newline=newline) if selected_cue_numbers else None,
             )
 
         normalize_managed_file(temp_name)
