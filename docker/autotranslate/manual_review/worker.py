@@ -27,7 +27,9 @@ def choose_action(cues, verdicts, dialogue_count, *, structural=False):
     rejected = {key for key, value in verdicts.items() if value["verdict"] == "retry_cue"}
     uncertain = {key for key, value in verdicts.items() if value["verdict"] == "uncertain"}
     mandatory = {cue["cueNumber"] for cue in cues if set(cue["rules"]) - WAIVABLE}
-    repair = rejected | uncertain | mandatory
+    repair = rejected | mandatory
+    if uncertain:
+        return "manual", repair | uncertain
     limit = min(5, dialogue_count // 10)
     if len(rejected | mandatory) > limit:
         return "regenerate", repair

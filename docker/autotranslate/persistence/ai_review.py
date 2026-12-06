@@ -109,7 +109,8 @@ class AIReviewRepositoryMixin:
             db.execute("UPDATE ai_review_jobs SET state='queued' WHERE state='active'")
             if model is not None:
                 db.execute("""UPDATE OR IGNORE ai_review_jobs SET policy=?, due_at=?
-                    WHERE state='queued' AND intent='advisory' AND model=? AND policy='subtitle-review-v1'""",
+                    WHERE state='queued' AND intent='advisory' AND model=?
+                      AND policy IN ('subtitle-review-v1', 'subtitle-review-v2')""",
                            (policy, time.time(), model))
                 db.execute("""
                     UPDATE ai_review_jobs SET state='done', action='superseded'

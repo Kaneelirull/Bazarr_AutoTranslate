@@ -94,8 +94,11 @@ class ReviewRecovery:
             if (selected is None and index not in by_index) or (selected is not None and original.number not in selected):
                 continue
             cue = cue_evidence(original, candidate, by_index.get(index, ()))
-            neighbors = (index - 1, index + 1, index - 2, index + 2, index - 3, index + 3)
-            cue["context"] = [cue_evidence(originals[j], translated[j]) for j in neighbors if 0 <= j < len(originals)]
+            neighbors = range(max(0, index - 5), min(len(originals), index + 6))
+            cue["context"] = [
+                {**cue_evidence(originals[j], translated[j]), "offset": j - index}
+                for j in neighbors if j != index
+            ]
             cues.append(cue)
         return cues
 

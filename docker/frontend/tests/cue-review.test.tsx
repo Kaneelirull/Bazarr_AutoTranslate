@@ -9,6 +9,20 @@ const data = { planId: 1, expectedUpdatedAt: 9, sourceHash: "a".repeat(64), cand
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 afterEach(() => vi.unstubAllGlobals());
 
+it.each([
+  [true, "AI assessment failed"],
+  [false, "AI is uncertain"],
+])("distinguishes an incomplete assessment (%s) from a model verdict", async (incomplete, label) => {
+  const ai_triage = { verdict: "uncertain", reason: "Assessment detail", confidence: incomplete ? 0 : 0.6,
+                      model: "test-model", incomplete };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ ...data, items: [{ ...cue, ai_triage }] })));
+  render(<CueReview item={item} disabled={false} onMutation={vi.fn()} />);
+  const notice = (await screen.findByText(label)).parentElement;
+  expect(notice).toHaveTextContent("Assessment detail");
+  if (incomplete) expect(notice).not.toHaveTextContent("confidence");
+  else expect(notice).toHaveTextContent("confidence 0.60");
+});
+
 it("preserves text, escapes markup and submits only identifiers and revisions using the keyboard", async () => {
   const fetch = vi.fn().mockImplementation(async (_url, init) => response(init?.method ? { outcome: "queued" } : data));
   vi.stubGlobal("fetch", fetch);

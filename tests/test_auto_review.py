@@ -59,10 +59,51 @@ class EvaluatorTests(unittest.TestCase):
 
     def test_partial_and_duplicate_results_are_rejected(self):
         for result in (reply(verdict(1, "accept")), reply(verdict(1, "accept"), verdict(1, "accept"))):
+            post = Mock(return_value=result)
             evaluator = ReviewEvaluator(AISettings("http://mock", "model", format_retries=0),
-                                        Mock(return_value=result), get=loaded())
-            with self.assertRaises(InvalidAssessment):
-                evaluator.assess([cue(1), cue(2)], "en", "et")
+                                        post, get=loaded())
+            verdicts = evaluator.assess([cue(1), cue(2)], "en", "et")
+            self.assertEqual(post.call_count, 2)
+            self.assertTrue(all(value["incomplete"] for value in verdicts.values()))
+
+    def test_context_windows_by_position_and_only_uncertain_cues_expand(self):
+        from autotranslate.manual_review.recovery import ReviewRecovery
+        from autotranslate.subtitles.foundation import SubtitleCue
+
+        originals = [SubtitleCue(n * 10, "", ["English"]) for n in range(1, 13)]
+        targets = [SubtitleCue(n * 10, "", ["Swedish"]) for n in range(1, 13)]
+        cues = ReviewRecovery._evidence(originals, targets, [], {10, 60, 120})
+        post = Mock(side_effect=[
+            reply(verdict(10, "accept"), verdict(60, "uncertain"), verdict(120, "accept")),
+            reply(verdict(60, "accept")),
+        ])
+        ReviewEvaluator(AISettings("http://mock", "model"), post, get=loaded()).assess(cues, "en", "sv")
+        first, second = [json.loads(c.kwargs["json"]["messages"][1]["content"])["cues"]
+                         for c in post.call_args_list]
+        self.assertEqual([[n["offset"] for n in c["context"]] for c in first],
+                         [[1, 2, 3], [-3, -2, -1, 1, 2, 3], [-3, -2, -1]])
+        self.assertEqual([c["cueNumber"] for c in second], [60])
+        self.assertEqual([n["offset"] for n in second[0]["context"]], [-5,-4,-3,-2,-1,1,2,3,4,5])
+        self.assertEqual(second[0]["context"][0]["targetText"], "Swedish")
+
+    def test_review_rubric_examples_and_conservative_outcomes(self):
+        examples = [
+            ('♪ "Do I Wanna Know?" by Arctic Monkeys ♪', '♪ "Do I Wanna Know?" av Arctic Monkeys ♪', "accept"),
+            ('♪ "Starburster" by Fontaines D.C. ♪', '♪ "Starburster" av Fontaines D.C. ♪', "accept"),
+            ('♪ "Starburster" by Fontaines D.C. ♪', '♪ "Starburster" av Fontaines D.C. ♪', "accept"),
+            ("Nan. Richie Stevenson?", "Nan. Richie Stevenson?", "uncertain"),
+            (cue(1)["sourceText"], cue(1)["targetText"], "retry_cue"),
+        ]
+        cues = [{**cue(n), "sourceText": source, "targetText": target} for n, (source, target, _) in enumerate(examples, 1)]
+        cues[3]["context"] = [{"cueNumber": 5, "offset": 1, "sourceText": "Me and Richie go way back.",
+                               "targetText": "Jag och Richie har känt varandra länge."}]
+        post = Mock(side_effect=[reply(*(verdict(n, item[2]) for n, item in enumerate(examples, 1))),
+                                 reply(verdict(4, "uncertain"))])
+        results = ReviewEvaluator(AISettings("http://mock", "model"), post, get=loaded()).assess(cues, "en", "sv")
+        prompt = post.call_args.kwargs["json"]["messages"][0]["content"]
+        self.assertIn("Song titles, artist names, and confirmed character names", prompt)
+        self.assertIn("does not excuse untranslated dialogue", prompt)
+        self.assertEqual(choose_action(cues, results, 100), ("manual", {4, 5}))
 
     def test_uncertain_second_pass_and_no_cache_shortcut(self):
         transport = Mock(side_effect=[reply(verdict(1, "uncertain")), reply(verdict(1, "retry_cue"))])
@@ -116,7 +157,7 @@ class EvaluatorTests(unittest.TestCase):
 
     def test_policy_boundaries(self):
         cues = [cue(number) for number in range(1, 7)]
-        self.assertEqual(choose_action(cues[:1], {1: verdict(1, "uncertain")}, 10)[0], "repair")
+        self.assertEqual(choose_action(cues[:1], {1: verdict(1, "uncertain")}, 10)[0], "manual")
         self.assertEqual(choose_action(cues[:1], {1: verdict(1, "accept")}, 10)[0], "publish")
         self.assertEqual(choose_action(cues, {i: verdict(i, "retry_cue") for i in range(1, 7)}, 100)[0], "regenerate")
         self.assertEqual(choose_action(cues, {i: verdict(i, "uncertain") for i in range(1, 7)}, 100)[0], "manual")
@@ -254,7 +295,7 @@ class DurableReviewTests(unittest.TestCase):
         original = cue(1)
         repaired = {**original, "targetText": "John Smith ütles, et peaksime nüüd lahkuma."}
         evaluator = SimpleNamespace(settings=AISettings("http://mock", "model"),
-                                    assess=Mock(side_effect=[{1: verdict(1, "uncertain")},
+                                    assess=Mock(side_effect=[{1: verdict(1, "retry_cue")},
                                                              {1: verdict(1, "accept")}]))
         stage = self.root / "stage.srt"
         adapter = SimpleNamespace(
