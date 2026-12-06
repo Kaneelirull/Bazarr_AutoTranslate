@@ -4,14 +4,14 @@ export type AIReview = {
   state: "queued" | "active" | "done";
   action: string | null;
   attempts: number;
-  result: { reason?: string; unresolvedCueIds?: number[]; repairedCueIds?: number[] };
+  result: { reason?: string; errorCode?: string; nextRetryAt?: number; unresolvedCueIds?: number[]; repairedCueIds?: number[] };
 };
 
 export type ReviewCue = {
   cueNumber: number; timestamp: string; sourceText: string; targetText: string;
   sourceCueHash: string; targetCueHash: string; reason: string; rules: string[]; canApproveName: boolean; canApproveCue: boolean;
   decision?: "approve" | "retry" | null; rememberPhrase?: boolean;
-  ai_triage?: { verdict: "approve" | "retry" | "uncertain"; confidence: number; reason: string; model: string; generated_at?: number } | null;
+  ai_triage?: { verdict: "approve" | "retry" | "uncertain"; confidence: number; reason: string; model: string; generated_at?: number; incomplete?: boolean } | null;
   context: Array<{ cueNumber: number; sourceText: string; targetText: string }>;
 };
 export type CueReviewPayload = {

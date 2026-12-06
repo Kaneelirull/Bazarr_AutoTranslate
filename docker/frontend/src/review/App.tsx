@@ -219,7 +219,7 @@ export function ReviewApp({ timeZone = "UTC", pollInterval = 20_000 }: { timeZon
     />
     {loadError && <p className="review-error" role="alert">Could not refresh manual reviews. Existing data may be stale. {loadError}</p>}
     {!payload.actionsEnabled && <p className="review-notice" id="review-disabled-note" role="status">Manual actions are disabled. Review records and controls remain available in read-only form.</p>}
-    {Boolean(payload.aiReview?.ollamaWaiting) && <p className="review-notice" role="status">Ollama is unavailable. Queued assessments will retry automatically.</p>}
+    {Boolean(payload.aiReview?.ollamaWaiting) && <p className="review-notice" role="status">Some Ollama assessments are waiting to retry. Open a review for details.</p>}
     <section className="review-summary" aria-label="Manual review summary" aria-live="polite">
       {[ ["Needs attention", counts.needsAttention, "tone-warning"], ["Manually queued", counts.manuallyQueued, "tone-accent"], ["Resolved", counts.resolved, "tone-success"], ["Dismissed", counts.dismissed, ""] ].map(([label, value, tone]) =>
         <span className={`review-summary-item ${tone}`} key={String(label)}><span>{label}</span><strong>{numberValue(value).toLocaleString()}</strong></span>)}

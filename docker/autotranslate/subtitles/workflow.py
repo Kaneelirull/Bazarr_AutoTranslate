@@ -1562,7 +1562,7 @@ def _shutdown_repair_executor() -> None:
 def _regeneration_delay_cycles(attempts: int) -> int:
     return min(_runtime.REGENERATION_MAX_DELAY_CYCLES, max(1, round(_runtime.REGENERATION_INITIAL_DELAY_CYCLES * _runtime.REGENERATION_BACKOFF_MULTIPLIER ** max(0, int(attempts)))))
 
-def _schedule_validation_retry(*, report, action: str, source_path: str, source_lang: str, target_path: str, target_lang: str, item_type: str | None, item_id: int | None, title: str, series_key: str | None, series_title: str | None) -> dict | None:
+def _schedule_validation_retry(*, report, action: str, source_path: str, source_lang: str, target_path: str, target_lang: str, item_type: str | None, item_id: int | None, title: str, series_key: str | None, series_title: str | None, defer_ai_admission: bool = False) -> dict | None:
     if item_type not in ('episodes', 'movies') or item_id is None:
         return None
     if report is None or not hasattr(report, 'valid'):
@@ -1622,7 +1622,10 @@ def _schedule_validation_retry(*, report, action: str, source_path: str, source_
         if candidate:
             state_store.set_retry_candidate(plan['id'], *candidate)
         if getattr(report, 'manual_review', False):
-            _runtime.hold_candidate_for_review(state_store, plan['id'], 'unresolved_cues')
+            if defer_ai_admission:
+                state_store.hold_retry_for_review(plan['id'], 'unresolved_cues')
+            else:
+                _runtime.hold_candidate_for_review(state_store, plan['id'], 'unresolved_cues')
         publication = state_store.publication_for_target(target_path)
         if publication:
             state_store.set_retry_candidate(plan['id'], publication['candidate_path'], publication['candidate_hash'])
@@ -1654,7 +1657,7 @@ def _resolve_retry_success(plan_id: int | None, expected_source_hash: str | None
         print(f'{_runtime.YELLOW}[RETRY] Could not resolve retry plan: {exc}{_runtime.RESET}')
         return False
 
-def _validate_translated_file(source_path: str, target_path: str, source_lang: str, target_lang: str, item_id: int | None, title: str='', dry_run: bool=False, *, defer_repair: bool=False, item_type: str | None=None, media_duration: float | None=None, origin: str | None=None, provenance_source_hash: str | None=None, series_key: str | None=None, series_title: str | None=None, maintenance_scan_job_id: str | None=None, retry_plan_id: int | None=None, trial_owner: str | None=None, trial_job_id: int | None=None, trial_plan_id: int | None=None, trial_generation: int | None=None, prepared_analysis=None) -> tuple[str, object]:
+def _validate_translated_file(source_path: str, target_path: str, source_lang: str, target_lang: str, item_id: int | None, title: str='', dry_run: bool=False, *, defer_repair: bool=False, item_type: str | None=None, media_duration: float | None=None, origin: str | None=None, provenance_source_hash: str | None=None, series_key: str | None=None, series_title: str | None=None, maintenance_scan_job_id: str | None=None, retry_plan_id: int | None=None, trial_owner: str | None=None, trial_job_id: int | None=None, trial_plan_id: int | None=None, trial_generation: int | None=None, prepared_analysis=None, defer_ai_admission: bool=False) -> tuple[str, object]:
     identity = {'itemType': item_type, 'itemId': item_id, 'sourceLanguage': source_lang, 'targetLanguage': target_lang, 'canonicalSeriesKey': series_key, 'mediaTitle': title}
     if _runtime._get_validation_state().publication_for_target(target_path):
         from .foundation import ValidationReport
@@ -1903,14 +1906,14 @@ def _validate_translated_file(source_path: str, target_path: str, source_lang: s
         for coordination_key in ('trial_owner', 'trial_job_id', 'trial_plan_id', 'trial_generation'):
             synchronous_kwargs.pop(coordination_key, None)
         result = _runtime._perform_repair(**synchronous_kwargs)
-        _runtime._schedule_validation_retry(report=result.report, action=result.action, source_path=source_path, source_lang=source_lang, target_path=target_path, target_lang=target_lang, item_type=item_type, item_id=item_id, title=label, series_key=series_key, series_title=series_title)
+        _runtime._schedule_validation_retry(report=result.report, action=result.action, source_path=source_path, source_lang=source_lang, target_path=target_path, target_lang=target_lang, item_type=item_type, item_id=item_id, title=label, series_key=series_key, series_title=series_title, defer_ai_admission=defer_ai_admission)
         return (result.action, result.report)
     action = _runtime._apply_cleanup_action(target_path, source_path, target_lang, report, expected_target_hash=expected_target_hash, format_fixes=format_fixes, format_recovered_cues=format_recovered_cues, completeness=completeness, origin=effective_origin, item_type=item_type, item_id=item_id, dry_run=dry_run)
     if action in ('quarantined', 'deleted') and item_id is not None:
         _runtime._clear_submission(item_id, target_lang, item_type)
         _runtime._clear_submission_for_path(target_path, target_lang)
         print(f"[CLEANUP] Cleared submission cooldown for {label} '{target_lang}'; retry suppressed for the remainder of this cycle")
-    _runtime._schedule_validation_retry(report=report, action=action, source_path=source_path, source_lang=source_lang, target_path=target_path, target_lang=target_lang, item_type=item_type, item_id=item_id, title=label, series_key=series_key, series_title=series_title)
+    _runtime._schedule_validation_retry(report=report, action=action, source_path=source_path, source_lang=source_lang, target_path=target_path, target_lang=target_lang, item_type=item_type, item_id=item_id, title=label, series_key=series_key, series_title=series_title, defer_ai_admission=defer_ai_admission)
     return (action, report)
 EXPORTS = {
     name: globals()[name] for name in (

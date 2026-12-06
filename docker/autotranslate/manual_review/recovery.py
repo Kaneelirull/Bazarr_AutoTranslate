@@ -36,6 +36,19 @@ class ReviewRecovery:
         if self.service.on_change:
             self.service.on_change()
 
+    def readable(self, *paths):
+        for raw in paths:
+            path, _ = self.service._managed_path(raw)
+            if not path or not path.is_file():
+                return False
+            try:
+                with path.open("rb") as handle:
+                    if not handle.read(1):
+                        return False
+            except OSError:
+                return False
+        return True
+
     def inspect(self, job):
         plan = self.repository.manual_review_plan(job["plan_id"])
         source, _ = self.service._managed_path(job["source_path"])
@@ -81,8 +94,11 @@ class ReviewRecovery:
             if (selected is None and index not in by_index) or (selected is not None and original.number not in selected):
                 continue
             cue = cue_evidence(original, candidate, by_index.get(index, ()))
-            neighbors = (index - 1, index + 1, index - 2, index + 2, index - 3, index + 3)
-            cue["context"] = [cue_evidence(originals[j], translated[j]) for j in neighbors if 0 <= j < len(originals)]
+            neighbors = range(max(0, index - 5), min(len(originals), index + 6))
+            cue["context"] = [
+                {**cue_evidence(originals[j], translated[j]), "offset": j - index}
+                for j in neighbors if j != index
+            ]
             cues.append(cue)
         return cues
 
