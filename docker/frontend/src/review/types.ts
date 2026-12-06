@@ -4,7 +4,7 @@ export type AIReview = {
   state: "queued" | "active" | "done";
   action: string | null;
   attempts: number;
-  result: { reason?: string; unresolvedCueIds?: number[]; repairedCueIds?: number[] };
+  result: { reason?: string; errorCode?: string; nextRetryAt?: number; unresolvedCueIds?: number[]; repairedCueIds?: number[] };
 };
 
 export type ReviewCue = {

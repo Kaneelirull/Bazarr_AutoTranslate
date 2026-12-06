@@ -36,6 +36,19 @@ class ReviewRecovery:
         if self.service.on_change:
             self.service.on_change()
 
+    def readable(self, *paths):
+        for raw in paths:
+            path, _ = self.service._managed_path(raw)
+            if not path or not path.is_file():
+                return False
+            try:
+                with path.open("rb") as handle:
+                    if not handle.read(1):
+                        return False
+            except OSError:
+                return False
+        return True
+
     def inspect(self, job):
         plan = self.repository.manual_review_plan(job["plan_id"])
         source, _ = self.service._managed_path(job["source_path"])

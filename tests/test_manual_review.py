@@ -126,12 +126,12 @@ class ManualReviewTests(unittest.TestCase):
             reopened = self.make_store(root)
             try:
                 migrated = reopened.manual_review_plan(plan["id"])
-                self.assertEqual(SCHEMA_VERSION, 21)
+                self.assertEqual(SCHEMA_VERSION, 22)
                 self.assertEqual(migrated["state"], "regeneration_waiting")
                 self.assertEqual(migrated["lastDeferralClass"], "manual_review")
                 self.assertIsNone(migrated["finalOutcome"])
                 self.assertEqual(
-                    reopened._connection.execute("PRAGMA user_version").fetchone()[0], 21
+                    reopened._connection.execute("PRAGMA user_version").fetchone()[0], 22
                 )
                 self.assertIsNotNone(reopened._fetchone(
                     "SELECT name FROM sqlite_master WHERE type='table' "

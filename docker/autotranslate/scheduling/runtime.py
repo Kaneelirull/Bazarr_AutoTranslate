@@ -425,7 +425,7 @@ def _run_end_cycle_repair_retries(stats: dict) -> None:
             _runtime._get_validation_state().update_retry_plan(plan['id'], state='retry_in_progress', completed_cycle=_runtime._completed_cycle, end_cycle_repair_attempted=True, reason='end-of-cycle repair retry')
             if not source_path or not target_path or (not _runtime.os.path.exists(target_path)):
                 raise OSError('repair source or target is no longer available')
-            action, report = _runtime._validate_translated_file(source_path, target_path, plan.get('sourceLanguage') or '', plan['targetLanguage'], plan['itemId'], title=plan.get('mediaTitle') or '', defer_repair=False, item_type=plan['itemType'], origin='lingarr', provenance_source_hash=plan['sourceHash'], series_key=plan.get('seriesKey'), series_title=plan.get('seriesTitle'), retry_plan_id=plan['id'])
+            action, report = _runtime._validate_translated_file(source_path, target_path, plan.get('sourceLanguage') or '', plan['targetLanguage'], plan['itemId'], title=plan.get('mediaTitle') or '', defer_repair=False, item_type=plan['itemType'], origin='lingarr', provenance_source_hash=plan['sourceHash'], series_key=plan.get('seriesKey'), series_title=plan.get('seriesTitle'), retry_plan_id=plan['id'], defer_ai_admission=True)
             if action in ('valid', 'valid-warning', 'formatted', 'repaired'):
                 retry_resolved = _runtime._resolve_retry_success(
                     plan['id'], plan['sourceHash'],
@@ -446,7 +446,10 @@ def _run_end_cycle_repair_retries(stats: dict) -> None:
                     stats['retry_repairs_accepted'] = stats.get('retry_repairs_accepted', 0) + 1
             elif action == 'repair-deferred':
                 manual_review = bool(getattr(report, 'manual_review', False))
-                _runtime._get_validation_state().reschedule_retry_no_progress(plan['id'], completed_cycle=_runtime._completed_cycle, deferral_class='manual_review' if manual_review else 'repair_deferred', reason='end-of-cycle repair remained deferred', delay_cycles=1, lease_generation=trial['leaseGeneration'] if trial is not None else None)
+                state = _runtime._get_validation_state()
+                updated = state.reschedule_retry_no_progress(plan['id'], completed_cycle=_runtime._completed_cycle, deferral_class='manual_review' if manual_review else 'repair_deferred', reason='end-of-cycle repair remained deferred', delay_cycles=1, lease_generation=trial['leaseGeneration'] if trial is not None else None)
+                if manual_review:
+                    _runtime.admit_retained_review(state, updated)
                 if trial is not None:
                     _runtime._get_validation_state().settle_circuit_trial_for_retry(
                         plan['id'], lease_generation=trial['leaseGeneration'],
@@ -455,12 +458,15 @@ def _run_end_cycle_repair_retries(stats: dict) -> None:
                     )
             else:
                 manual_review = bool(getattr(report, 'manual_review', False))
-                _runtime._get_validation_state().reschedule_retry_no_progress(
+                state = _runtime._get_validation_state()
+                updated = state.reschedule_retry_no_progress(
                     plan['id'], completed_cycle=_runtime._completed_cycle,
                     deferral_class='manual_review' if manual_review else 'validation_failed',
                     reason=f'end-of-cycle repair finished with {action}', delay_cycles=1,
                     lease_generation=trial['leaseGeneration'] if trial is not None else None,
                 )
+                if manual_review and action == 'quarantined':
+                    _runtime.admit_retained_review(state, updated)
                 if trial is not None:
                     _runtime._get_validation_state().settle_circuit_trial_for_retry(
                         plan['id'], lease_generation=trial['leaseGeneration'],

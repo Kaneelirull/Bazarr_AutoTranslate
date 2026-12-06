@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+import time
 
 import requests
 
 from .ai_approval import AITriageError
 
-POLICY_VERSION = "subtitle-review-v1"
+POLICY_VERSION = "subtitle-review-v2"
 VERDICTS = {"accept", "retry_cue", "uncertain"}
 CATEGORIES = {"none", "copied", "omission", "mistranslation", "name", "other"}
 SCHEMA = {
@@ -30,12 +31,62 @@ class InvalidAssessment(AITriageError):
     """Ollama responded but failed the assessment contract."""
 
 
+class GenerationLimit(InvalidAssessment):
+    """Ollama exhausted the output budget."""
+
+
+class ModelNotReady(AITriageError):
+    """The warm-up completed without making the requested model available."""
+
+
 class ReviewEvaluator:
-    def __init__(self, settings, request=None):
+    def __init__(self, settings, request=None, *, get=None):
         self.settings = settings
         self.request = request or requests.post
+        self.get = get or requests.get
 
-    def _batch(self, cues, source_language, target_language, second):
+    def _call(self, method, path, stage, timeout, report, count=0, **kwargs):
+        started = time.monotonic()
+        try:
+            response = method(f"{self.settings.url}{path}", timeout=(5, timeout), **kwargs)
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            status = getattr(exc.response, "status_code", None)
+            report(f"stage={stage} cues={count} elapsed={time.monotonic()-started:.2f}s "
+                   f"error={type(exc).__name__} http={status}")
+            raise
+        report(f"stage={stage} cues={count} elapsed={time.monotonic()-started:.2f}s http={response.status_code}")
+        return response
+
+    def _loaded(self, report):
+        response = self._call(self.get, "/api/ps", "readiness", 10, report)
+        try:
+            models = response.json()["models"]
+            if not isinstance(models, list):
+                raise ValueError
+            configured = self.settings.model
+            if ":" not in configured.rsplit("/", 1)[-1]:
+                configured += ":latest"
+            return any(configured in (model.get("name"), model.get("model"))
+                       for model in models if isinstance(model, dict))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ModelNotReady("Ollama returned an invalid model inventory.") from exc
+
+    def _prepare(self, report, stopped):
+        if self._loaded(report):
+            return
+        if stopped():
+            raise InterruptedError("AI review stopping")
+        report("stage=warmup outcome=started")
+        self._call(self.request, "/api/chat", "warmup", self.settings.warmup_timeout, report,
+                   json={"model": self.settings.model, "messages": [], "stream": False,
+                         "options": {"num_ctx": self.settings.num_ctx}})
+        if stopped():
+            raise InterruptedError("AI review stopping")
+        if not self._loaded(report):
+            raise ModelNotReady("Configured Ollama model was not ready after warm-up.")
+
+    def _batch(self, cues, source_language, target_language, second, report, stopped, *, fallback=False):
         prompt = (
             "Assess the complete translation of each numbered cue for meaning, omissions, "
             "copied dialogue, and correct names. Accept only if the entire cue is accurate "
@@ -46,17 +97,25 @@ class ReviewEvaluator:
         evidence = {"sourceLanguage": source_language, "targetLanguage": target_language, "cues": cues}
         body = {
             "model": self.settings.model, "stream": False, "format": SCHEMA,
-            "think": self.settings.think and second,
-            "options": {"temperature": 0, "num_ctx": self.settings.num_ctx},
+            "think": self.settings.think and second and not fallback,
+            "options": {"temperature": 0, "num_ctx": self.settings.num_ctx,
+                        "num_predict": 512 if fallback else (3072 if second else 2048)},
             "messages": [{"role": "system", "content": prompt},
                          {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}],
         }
         expected = {cue["cueNumber"] for cue in cues}
-        for _ in range(self.settings.format_retries + 1):
-            response = self.request(f"{self.settings.url}/api/chat", json=body, timeout=(5, 90))
-            response.raise_for_status()
+        stage = "fallback" if fallback else ("second_pass" if second else "first_pass")
+        for _ in range(1 if fallback else self.settings.format_retries + 1):
+            if stopped():
+                raise InterruptedError("AI review stopping")
+            response = self._call(self.request, "/api/chat", stage, self.settings.inference_timeout,
+                                  report, len(cues), json=body)
             try:
-                payload = json.loads(response.json()["message"]["content"])
+                envelope = response.json()
+                if envelope.get("done_reason") == "length":
+                    report(f"stage={stage} cues={len(cues)} outcome=generation_limit")
+                    raise GenerationLimit("Ollama reached the generation limit.")
+                payload = json.loads(envelope["message"]["content"])
                 if not isinstance(payload, dict) or set(payload) != {"cues"}:
                     continue
                 values = payload["cues"]
@@ -72,14 +131,18 @@ class ReviewEvaluator:
                     for value in values
                 ) and {value["cueNumber"] for value in values} == expected:
                     return values
-            except (TypeError, KeyError, ValueError):
+            except (TypeError, KeyError, ValueError, AttributeError):
                 continue
+        report(f"stage={stage} cues={len(cues)} outcome=invalid_output")
         raise InvalidAssessment("Ollama returned incomplete or invalid cue verdicts")
 
-    def assess(self, cues, source_language, target_language, *, stopped=lambda: False):
+    def assess(self, cues, source_language, target_language, *, stopped=lambda: False, report=lambda _: None):
         results = {}
+        prepared = False
         for second in (False, True):
-            pending = [cue for cue in cues if not second or results[cue["cueNumber"]]["verdict"] == "uncertain"]
+            pending = [cue for cue in cues if not second or (
+                results[cue["cueNumber"]]["verdict"] == "uncertain"
+                and not results[cue["cueNumber"]].get("incomplete"))]
             size = 1 if second else 8
             for start in range(0, len(pending), size):
                 if stopped():
@@ -98,6 +161,29 @@ class ReviewEvaluator:
                                             for item in (context if second else context[:2])]
                     batch.append(evidence)
                 if batch:
-                    values = self._batch(batch, source_language, target_language, second)
+                    if not prepared:
+                        self._prepare(report, stopped)
+                        prepared = True
+                    def run(part, *, fallback=False):
+                        return self._batch(part, source_language, target_language, second, report, stopped,
+                                           fallback=fallback)
+
+                    def recover(part, *, fallback=False):
+                        try:
+                            return run(part, fallback=fallback)
+                        except InvalidAssessment:
+                            return [dict(cueNumber=cue["cueNumber"], verdict="uncertain", category="other",
+                                         reason="Ollama did not complete a valid bounded assessment.",
+                                         confidence=0, incomplete=True) for cue in part]
+                    try:
+                        values = run(batch)
+                    except GenerationLimit:
+                        if second:
+                            values = recover(batch, fallback=True)
+                        else:
+                            middle = len(batch) // 2
+                            values = recover(batch[:middle]) + recover(batch[middle:]) if middle else [
+                                dict(cueNumber=batch[0]["cueNumber"], verdict="uncertain", category="other",
+                                     reason="Ollama reached the generation limit.", confidence=0, incomplete=True)]
                     results.update((value["cueNumber"], value) for value in values)
         return results

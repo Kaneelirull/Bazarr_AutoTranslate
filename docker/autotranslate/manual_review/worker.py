@@ -2,20 +2,26 @@
 from __future__ import annotations
 
 import threading
+import time
+from datetime import datetime, timezone
 
 import requests
 
-from .evaluator import InvalidAssessment, POLICY_VERSION
+from .evaluator import InvalidAssessment, ModelNotReady, POLICY_VERSION
 
 ELIGIBLE_REASONS = {
     "unresolved_cues", "candidate_completeness", "retained candidate needs validation review",
     "end-of-cycle repair remained deferred",
+    "end-of-cycle repair finished with quarantined",
 }
+ELIGIBILITY = ({"retained_validation_candidate"}, ELIGIBLE_REASONS)
 # The app may waive these cue-level heuristics, never file-level validation.
 WAIVABLE = {"copied_source", "ambiguous_copied_source", "excessive_lines", "cue_too_long", "abnormal_expansion"}
 
 
 def choose_action(cues, verdicts, dialogue_count, *, structural=False):
+    if any(value.get("incomplete") for value in verdicts.values()):
+        return "manual", {key for key, value in verdicts.items() if value["verdict"] != "accept"}
     if structural:
         return "regenerate", set()
     rejected = {key for key, value in verdicts.items() if value["verdict"] == "retry_cue"}
@@ -55,12 +61,14 @@ class AIReviewWorker:
             return False
         if request_id is not None:
             return self.repository.enqueue_ai_review(plan_id, self.model, POLICY_VERSION, "advisory",
-                                                     request_id=request_id)
-        if (self.mode == "off" or plan.get("targetLanguage") not in {"et", "sv"}
-                or plan.get("lastReason") not in ELIGIBLE_REASONS):
+                                                     request_id=request_id, readable=self.adapter.readable,
+                                                     expected_revision=plan["updatedAt"])
+        if self.mode == "off" or plan.get("targetLanguage") not in {"et", "sv"}:
             return False
         return self.repository.enqueue_ai_review(plan_id, self.model, POLICY_VERSION,
-                                                 self.intent_for(plan["targetLanguage"]))
+                                                 self.intent_for(plan["targetLanguage"]),
+                                                 eligibility=ELIGIBILITY, readable=self.adapter.readable,
+                                                 expected_revision=plan["updatedAt"])
 
     def start(self):
         self.repository.recover_ai_review_jobs(self.model, POLICY_VERSION, self.mode, self.languages)
@@ -82,7 +90,8 @@ class AIReviewWorker:
                     cycle = self.adapter.cycle()
                     if self.mode != "off":
                         self.repository.admit_ai_review_backlog(
-                            cycle, self.model, POLICY_VERSION, self.mode, self.languages, ELIGIBLE_REASONS)
+                            cycle, self.model, POLICY_VERSION, self.mode, self.languages, ELIGIBILITY,
+                            self.adapter.readable)
                     job = self.repository.claim_ai_review(self.model, POLICY_VERSION, automatic=self.mode != "off")
                 if job:
                     self.process(job)
@@ -93,18 +102,28 @@ class AIReviewWorker:
 
     def process(self, job):
         staged = None
+        started = time.monotonic()
+
+        def report(message):
+            self.adapter.emit(f"[AI REVIEW] review={job['plan_id']} job={job['id']} model={self.model} {message}")
+
+        def finish(outcome):
+            report(f"outcome={outcome} elapsed={time.monotonic()-started:.2f}s")
+            return outcome
+
         try:
+            report(f"stage=assessment outcome=started intent={job['intent']}")
             with self.shutdown_lock:
                 if self.stop_event.is_set():
                     return None
                 if not self.repository.ai_review_job_is_current(job):
-                    return self.repository.finish_ai_review(job, "superseded", {})
+                    return finish(self.repository.finish_ai_review(job, "superseded", {}))
                 snapshot = self.adapter.inspect(job)
             plan = snapshot["plan"]
             cues = snapshot["cues"]
             stopped = self.stop_event.is_set
             verdicts = self.evaluator.assess(cues, plan["sourceLanguage"], plan["targetLanguage"],
-                                            stopped=stopped)
+                                            stopped=stopped, report=report)
             action, unresolved = choose_action(cues, verdicts, snapshot["dialogue"],
                                                 structural=snapshot["structural"])
             if snapshot.get("already_valid") and not cues:
@@ -112,6 +131,9 @@ class AIReviewWorker:
             automatic = job["intent"] == "auto" and self.intent_for(plan["targetLanguage"]) == "auto"
             answer = {"verdicts": list(verdicts.values()), "unresolvedCueIds": sorted(unresolved),
                       "proposedAction": action, "cueEvidence": cues}
+            if any(value.get("incomplete") for value in verdicts.values()):
+                answer.update(reason="Ollama did not complete a valid bounded assessment.",
+                              errorCode="ollama_invalid_output")
             if not automatic:
                 action = "advisory" if job["intent"] == "advisory" else "shadow"
             elif action == "repair" and not self.adapter.can_repair():
@@ -126,8 +148,11 @@ class AIReviewWorker:
                 if can_start:
                     staged, changed, repaired_cues = self.adapter.repair(job, snapshot, unresolved, stopped)
                     checked = self.evaluator.assess(repaired_cues, plan["sourceLanguage"], plan["targetLanguage"],
-                                                    stopped=stopped)
+                                                    stopped=stopped, report=report)
                     verdicts.update(checked)
+                    if any(value.get("incomplete") for value in checked.values()):
+                        answer.update(reason="Ollama did not complete a valid bounded assessment.",
+                                      errorCode="ollama_invalid_output")
                     unresolved -= {key for key in changed if key in checked and checked[key]["verdict"] == "accept"}
                     answer.update(verdicts=list(verdicts.values()), unresolvedCueIds=sorted(unresolved),
                                   repairedCueIds=sorted(changed))
@@ -139,25 +164,40 @@ class AIReviewWorker:
             with self.shutdown_lock:
                 if stopped():
                     return None
-                return self.adapter.commit(job, snapshot, action, answer, verdicts, staged, self.retry_limit)
-        except requests.RequestException as exc:
+                return finish(self.adapter.commit(job, snapshot, action, answer, verdicts, staged, self.retry_limit))
+        except (requests.RequestException, ModelNotReady) as exc:
             with self.shutdown_lock:
                 if not self.stop_event.is_set():
                     status = getattr(exc.response, "status_code", None)
-                    if status in {400, 404, 422}:
-                        self.repository.finish_ai_review(job, "manual", {
+                    if status is not None and 400 <= status < 500 and status not in {408, 429}:
+                        finish(self.repository.finish_ai_review(job, "manual", {
                             "reason": "Ollama rejected the assessment configuration.",
-                        })
+                            "errorCode": "ollama_configuration",
+                        }))
                     else:
-                        self.repository.retry_ai_review(job, "Ollama unavailable")
+                        if isinstance(exc, ModelNotReady):
+                            code, reason = "ollama_model_not_ready", str(exc)
+                        elif isinstance(exc, requests.ReadTimeout) or status == 408:
+                            code, reason = "ollama_read_timeout", "Ollama response timed out."
+                        elif status is not None:
+                            code, reason = "ollama_http_error", f"Ollama returned HTTP {status}."
+                        else:
+                            code, reason = "ollama_connection", "Could not connect to Ollama."
+                        due = self.repository.retry_ai_review(job, reason, error_code=code)
+                        report(f"stage=backoff error={code} exception={type(exc).__name__} http={status} "
+                               f"next_retry={datetime.fromtimestamp(due, timezone.utc).isoformat()} "
+                               f"elapsed={time.monotonic()-started:.2f}s")
                     self.adapter.changed()
         except (InvalidAssessment, OSError, ValueError, RuntimeError) as exc:
             with self.shutdown_lock:
                 if not self.stop_event.is_set():
-                    self.adapter.emit(f"[AI REVIEW] Job {job['id']} needs attention: {type(exc).__name__}")
-                    result = self.repository.finish_ai_review(job, "manual", {"reason": "AI assessment or recovery could not finish."})
+                    report(f"stage=assessment error={type(exc).__name__}")
+                    detail = ({"reason": str(exc), "errorCode": "ollama_invalid_output"}
+                              if isinstance(exc, InvalidAssessment) else
+                              {"reason": "AI assessment or recovery could not finish."})
+                    result = self.repository.finish_ai_review(job, "manual", detail)
                     self.adapter.changed()
-                    return result
+                    return finish(result)
         finally:
             if staged is not None:
                 with self.shutdown_lock:

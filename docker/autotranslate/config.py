@@ -148,6 +148,8 @@ class Config:
     ollama_think: bool
     ai_format_retries: int
     ai_job_retries: int
+    ollama_warmup_timeout_seconds: int
+    ollama_inference_timeout_seconds: int
     ai_review_mode: str
     ai_review_languages: frozenset[str]
 
@@ -280,6 +282,8 @@ class Config:
             ollama_think=_boolean(env, "OLLAMA_THINK", True),
             ai_format_retries=_integer(env, "AI_FORMAT_RETRIES", 3, 0),
             ai_job_retries=_integer(env, "AI_JOB_RETRIES", 3, 0),
+            ollama_warmup_timeout_seconds=_integer(env, "OLLAMA_WARMUP_TIMEOUT_SECONDS", 300, 1),
+            ollama_inference_timeout_seconds=_integer(env, "OLLAMA_INFERENCE_TIMEOUT_SECONDS", 180, 1),
             ai_review_mode=ai_review_mode,
             ai_review_languages=ai_review_languages,
         )

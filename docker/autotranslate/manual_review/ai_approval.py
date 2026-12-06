@@ -29,6 +29,8 @@ class AISettings:
     think: bool = True
     format_retries: int = 3
     job_retries: int = 3
+    warmup_timeout: int = 300
+    inference_timeout: int = 180
 
 
 _SETTINGS: AISettings | None = None
