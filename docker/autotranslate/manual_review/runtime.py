@@ -166,6 +166,8 @@ def build_manual_review_service(state_store) -> ManualReviewService:
         think=_runtime.OLLAMA_THINK,
         format_retries=_runtime.AI_FORMAT_RETRIES,
         job_retries=_runtime.AI_JOB_RETRIES,
+        warmup_timeout=_runtime.OLLAMA_WARMUP_TIMEOUT_SECONDS,
+        inference_timeout=_runtime.OLLAMA_INFERENCE_TIMEOUT_SECONDS,
     )
     service = ManualReviewService(
         state_store,
@@ -194,9 +196,16 @@ def build_manual_review_service(state_store) -> ManualReviewService:
 
 def hold_candidate_for_review(state, plan_id, reason):
     state.hold_retry_for_review(plan_id, reason)
+    admit_retained_review(state, state.manual_review_plan(plan_id))
+
+
+def admit_retained_review(state, plan):
+    if not plan or plan.get("lastDeferralClass") != "manual_review":
+        return
+    state.mark_ai_review_eligible(plan["id"], plan["updatedAt"], "retained_validation_candidate")
     service = _runtime._manual_review_service
     if service is not None and service.ai_review_worker is not None:
-        service.ai_review_worker.enqueue(plan_id)
+        service.ai_review_worker.enqueue(plan["id"])
 
 
 def _inspect_review_cues(plan, source, candidate, pairs):
@@ -234,4 +243,5 @@ def _inspect_review_cues(plan, source, candidate, pairs):
 
 
 EXPORTS = {"build_manual_review_service": build_manual_review_service,
-           "hold_candidate_for_review": hold_candidate_for_review}
+           "hold_candidate_for_review": hold_candidate_for_review,
+           "admit_retained_review": admit_retained_review}

@@ -742,6 +742,14 @@ class MigrationsRepositoryMixin:
                     item_type, item_id, target_language, source_hash);
             """)
             self._migration_checkpoint("automatic_ai_review")
+            self._execute_migration_script(db, """
+                CREATE TABLE IF NOT EXISTS ai_review_eligibility (
+                    plan_id INTEGER PRIMARY KEY REFERENCES retry_plans(id) ON DELETE CASCADE,
+                    plan_revision REAL NOT NULL,
+                    reason_code TEXT NOT NULL
+                );
+            """)
+            self._migration_checkpoint("ai_review_eligibility")
             migration_names = {
                 9: "maintenance history and migration ledger",
                 10: "durable repairs and cue recovery",
@@ -756,6 +764,7 @@ class MigrationsRepositoryMixin:
                 19: "durable manual review cue decisions",
                 20: "AI-assisted manual review suggestions",
                 21: "Durable AI review and recovery",
+                22: "Stable AI review admission reasons",
             }
             timestamp = time.time()
             for version, name in migration_names.items():

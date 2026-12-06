@@ -6,13 +6,38 @@ import time
 
 
 class AIReviewRepositoryMixin:
-    def enqueue_ai_review(self, plan_id, model, policy, intent, *, request_id=None, backlog=False):
+    def mark_ai_review_eligible(self, plan_id, revision, reason_code):
+        with self._transaction() as db:
+            db.execute("""
+                INSERT INTO ai_review_eligibility(plan_id,plan_revision,reason_code)
+                SELECT id,updated_at,? FROM retry_plans WHERE id=? AND updated_at=?
+                  AND state='regeneration_waiting' AND last_deferral_class='manual_review'
+                ON CONFLICT(plan_id) DO UPDATE SET plan_revision=excluded.plan_revision,
+                    reason_code=excluded.reason_code
+            """, (reason_code, plan_id, revision))
+
+    def enqueue_ai_review(self, plan_id, model, policy, intent, *, request_id=None, backlog=False,
+                          eligibility=None, readable=None, expected_revision=None):
         now = time.time()
         with self._transaction() as db:
             row = db.execute("SELECT * FROM retry_plans WHERE id=?", (plan_id,)).fetchone()
             if not row or not self._is_manual_hold(row) or not all(
                 row[key] for key in ("source_path", "artifact_path", "source_hash", "failed_output_hash")
             ):
+                return False
+            if expected_revision is not None and row["updated_at"] != expected_revision:
+                return False
+            if eligibility is not None:
+                codes, legacy_reasons = eligibility
+                marker = db.execute("""SELECT reason_code FROM ai_review_eligibility
+                    WHERE plan_id=? AND plan_revision=?""", (plan_id, row["updated_at"])).fetchone()
+                if (row["failure_class"] == "source_problem" or
+                        (marker[0] not in codes if marker else row["last_reason"] not in legacy_reasons)):
+                    return False
+                if db.execute("""SELECT 1 FROM subtitle_publications WHERE target_path=?
+                    AND state='manual_review' AND failure_count>=3""", (row["target_path"],)).fetchone():
+                    return False
+            if readable is not None and not readable(row["source_path"], row["artifact_path"]):
                 return False
             if request_id is not None:
                 previous = db.execute("SELECT * FROM ai_review_jobs WHERE request_id=?", (request_id,)).fetchone()
@@ -43,7 +68,8 @@ class AIReviewRepositoryMixin:
                   AND intent=? AND plan_revision=?
             """, (plan_id, model, policy, intent, row["updated_at"])).fetchone())
 
-    def admit_ai_review_backlog(self, cycle, model, policy, mode, languages, reasons):
+    def admit_ai_review_backlog(self, cycle, model, policy, mode, languages, eligibility, readable):
+        codes, legacy_reasons = eligibility
         with self._transaction() as db:
             if not db.execute("INSERT OR IGNORE INTO ai_review_backlog_cycle VALUES(?)", (cycle,)).rowcount:
                 return
@@ -53,7 +79,12 @@ class AIReviewRepositoryMixin:
                 WHERE p.last_deferral_class='manual_review' AND p.state='regeneration_waiting'
                   AND p.artifact_path IS NOT NULL AND p.source_path IS NOT NULL
                   AND p.target_language IN ('et','sv')
-                  AND p.last_reason IN (SELECT value FROM json_each(?))
+                  AND p.failure_class<>'source_problem'
+                  AND (EXISTS (SELECT 1 FROM ai_review_eligibility e WHERE e.plan_id=p.id
+                               AND e.plan_revision=p.updated_at AND e.reason_code IN (SELECT value FROM json_each(?)))
+                       OR (NOT EXISTS (SELECT 1 FROM ai_review_eligibility e WHERE e.plan_id=p.id
+                                       AND e.plan_revision=p.updated_at)
+                           AND p.last_reason IN (SELECT value FROM json_each(?))))
                   AND NOT EXISTS (SELECT 1 FROM manual_review_decision_scopes h WHERE h.retry_plan_id=p.id)
                   AND NOT EXISTS (SELECT 1 FROM ai_review_jobs j WHERE j.plan_id=p.id
                       AND j.source_hash=p.source_hash AND (j.candidate_hash=p.failed_output_hash OR
@@ -62,16 +93,24 @@ class AIReviewRepositoryMixin:
                       AND j.model=? AND j.policy=?
                       AND j.intent=CASE WHEN ?='auto' AND p.target_language IN
                           (SELECT value FROM json_each(?)) THEN 'auto' ELSE 'shadow' END)
-                ORDER BY p.updated_at ASC LIMIT 5
-            """, (json.dumps(sorted(reasons)), model, policy, mode, json.dumps(sorted(languages)))).fetchall()
+                ORDER BY p.updated_at ASC
+            """, (json.dumps(sorted(codes)), json.dumps(sorted(legacy_reasons)), model, policy, mode,
+                  json.dumps(sorted(languages)))).fetchall()
+            admitted = 0
             for row in rows:
                 intent = "auto" if mode == "auto" and row["target_language"] in languages else "shadow"
-                self.enqueue_ai_review(row["id"], model, policy, intent, backlog=True)
+                admitted += int(self.enqueue_ai_review(row["id"], model, policy, intent, backlog=True,
+                                                      eligibility=eligibility, readable=readable))
+                if admitted >= 5:
+                    break
 
     def recover_ai_review_jobs(self, model=None, policy=None, mode="off", languages=()):
         with self._transaction() as db:
             db.execute("UPDATE ai_review_jobs SET state='queued' WHERE state='active'")
             if model is not None:
+                db.execute("""UPDATE OR IGNORE ai_review_jobs SET policy=?, due_at=?
+                    WHERE state='queued' AND intent='advisory' AND model=? AND policy='subtitle-review-v1'""",
+                           (policy, time.time(), model))
                 db.execute("""
                     UPDATE ai_review_jobs SET state='done', action='superseded'
                     WHERE state='queued' AND (model<>? OR policy<>? OR (intent='auto' AND
@@ -99,22 +138,30 @@ class AIReviewRepositoryMixin:
             row = db.execute("""
                 SELECT * FROM ai_review_jobs WHERE state='queued' AND due_at<=?
                   AND model=? AND policy=? AND (? OR intent='advisory')
+                  AND NOT EXISTS (SELECT 1 FROM ai_review_jobs waiting WHERE waiting.state='queued'
+                    AND waiting.model=? AND waiting.policy=?
+                    AND json_extract(waiting.result_json,'$.cooldownUntil')>?)
                 ORDER BY backlog, CASE intent WHEN 'advisory' THEN 0 WHEN 'auto' THEN 1 ELSE 2 END,
                          created_at, id LIMIT 1
-            """, (time.time(), model, policy, int(automatic))).fetchone()
+            """, (time.time(), model, policy, int(automatic), model, policy, time.time())).fetchone()
             if row:
                 db.execute("UPDATE ai_review_jobs SET state='active', updated_at=? WHERE id=?",
                            (time.time(), row["id"]))
                 return dict(row)
         return None
 
-    def retry_ai_review(self, job, reason):
+    def retry_ai_review(self, job, reason, *, error_code="ollama_connection"):
         now = time.time()
+        delay = min(900, 15 * 2 ** min(job["attempts"], 6))
+        due = now + delay
+        details = {"reason": reason, "errorCode": error_code, "nextRetryAt": due,
+                   "cooldownUntil": now + min(60, delay)}
         with self._transaction() as db:
             db.execute("""
                 UPDATE ai_review_jobs SET state='queued', updated_at=?, due_at=?, attempts=attempts+1,
-                    action=? WHERE id=? AND state='active'
-            """, (now, now + min(900, 15 * 2 ** min(job["attempts"], 6)), reason, job["id"]))
+                    action=?, result_json=? WHERE id=? AND state='active'
+            """, (now, due, reason, json.dumps(details), job["id"]))
+        return due
 
     def snapshot_ai_destination(self, job, digest):
         with self._transaction() as db:
@@ -222,6 +269,7 @@ class AIReviewRepositoryMixin:
         job = dict(row)
         result = json.loads(job.pop("result_json"))
         result.pop("cueEvidence", None)
+        result.pop("cooldownUntil", None)
         return {**job, "result": result}
 
     def ai_review_active(self, plan):
@@ -264,7 +312,8 @@ class AIReviewRepositoryMixin:
                        SUM(action='regenerate') AS retranslations,
                        MIN(CASE WHEN state IN ('queued','active') THEN created_at END) AS oldest,
                        (SELECT COUNT(*) FROM ai_review_jobs wait
-                           WHERE wait.state='queued' AND wait.action='Ollama unavailable') AS service_waiting,
+                           WHERE wait.state='queued' AND (wait.action='Ollama unavailable'
+                               OR json_extract(wait.result_json,'$.nextRetryAt') IS NOT NULL)) AS service_waiting,
                        SUM(EXISTS (SELECT 1 FROM manual_review_actions a
                            WHERE a.retry_plan_id=ai_review_jobs.plan_id AND a.created_at>ai_review_jobs.updated_at
                            AND a.action IN ('approve_cue','retry_cue','queue_retry','recheck','dismiss'))) AS overrides
