@@ -9,6 +9,16 @@ const data = { planId: 1, expectedUpdatedAt: 9, sourceHash: "a".repeat(64), cand
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 afterEach(() => vi.unstubAllGlobals());
 
+it("labels a verified music credit without an AI confidence score", async () => {
+  const ai_triage = { verdict: "approve", reason: "Exact music credit", confidence: 1,
+                      model: "test-model", provenance: "music_credit" };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ ...data, items: [{ ...cue, ai_triage }] })));
+  render(<CueReview item={item} disabled={false} onMutation={vi.fn()} />);
+  const notice = (await screen.findByText("Music credit verified")).parentElement;
+  expect(notice).toHaveTextContent("Exact music credit");
+  expect(notice).not.toHaveTextContent("confidence");
+});
+
 it.each([
   [true, "AI assessment failed"],
   [false, "AI is uncertain"],

@@ -26,7 +26,8 @@ def cue(number):
 
 def verdict(number, outcome):
     return {"cueNumber": number, "verdict": outcome, "category": "none" if outcome == "accept" else "copied",
-            "reason": "The surrounding dialogue is untranslated.", "confidence": .95}
+            "reason": "The dialogue in this cue is untranslated.", "confidence": .95,
+            "evidence": "said we should leave now" if outcome == "retry_cue" else ""}
 
 
 def reply(*items):
@@ -97,13 +98,62 @@ class EvaluatorTests(unittest.TestCase):
         cues = [{**cue(n), "sourceText": source, "targetText": target} for n, (source, target, _) in enumerate(examples, 1)]
         cues[3]["context"] = [{"cueNumber": 5, "offset": 1, "sourceText": "Me and Richie go way back.",
                                "targetText": "Jag och Richie har känt varandra länge."}]
-        post = Mock(side_effect=[reply(*(verdict(n, item[2]) for n, item in enumerate(examples, 1))),
+        post = Mock(side_effect=[reply(verdict(4, "uncertain"), verdict(5, "retry_cue")),
                                  reply(verdict(4, "uncertain"))])
         results = ReviewEvaluator(AISettings("http://mock", "model"), post, get=loaded()).assess(cues, "en", "sv")
         prompt = post.call_args.kwargs["json"]["messages"][0]["content"]
         self.assertIn("Song titles, artist names, and confirmed character names", prompt)
         self.assertIn("does not excuse untranslated dialogue", prompt)
+        self.assertEqual([results[n]["provenance"] for n in (1, 2, 3)], ["music_credit"] * 3)
         self.assertEqual(choose_action(cues, results, 100), ("manual", {4, 5}))
+
+    def test_only_complete_matching_credits_bypass_ollama(self):
+        source = '♪ "Do I Wanna Know?"\nby Arctic Monkeys ♪'
+        target = '♪ “Do I Wanna Know?” av Arctic Monkeys ♪'
+        valid = {**cue(1), "sourceText": source, "targetText": target}
+        get, post = Mock(), Mock()
+        evaluator = ReviewEvaluator(AISettings("http://mock", "model"), post, get=get)
+        self.assertEqual(evaluator.assess([valid], "en", "sv")[1]["provenance"], "music_credit")
+        get.assert_not_called()
+        post.assert_not_called()
+        for variant in (
+            {**valid, "targetText": target.replace("Arctic Monkeys", "Another Artist")},
+            {**valid, "targetText": target.replace("Wanna Know", "Want to Know")},
+            {**valid, "targetText": target + " Leave now."},
+            {**valid, "sourceText": "♪ I want to go home ♪", "targetText": "♪ I want to go home ♪"},
+            {**valid, "rules": ["copied_source", "unexpected_script"]},
+        ):
+            post = Mock(return_value=reply(verdict(1, "accept")))
+            result = ReviewEvaluator(evaluator.settings, post, get=loaded()).assess([variant], "en", "sv")
+            post.assert_called_once()
+            self.assertNotIn("provenance", result[1])
+
+    def test_unsupported_retry_gets_one_wider_pass_and_cannot_trigger_repair(self):
+        current = {**cue(1), "context": [
+            {"cueNumber": i + 10, "offset": i, "sourceText": "Neighbor", "targetText": "Neighbor"}
+            for i in (-5, -4, -3, -2, -1, 1, 2, 3, 4, 5)
+        ]}
+        for unsupported in (
+            {**verdict(1, "retry_cue"), "category": "none"},
+            {**verdict(1, "retry_cue"), "evidence": "Neighbor"},
+            {**verdict(1, "retry_cue"), "evidence": ""},
+        ):
+            post = Mock(return_value=reply(unsupported))
+            results = ReviewEvaluator(AISettings("http://mock", "model"), post, get=loaded()).assess([current], "en", "sv")
+            first, second = [json.loads(c.kwargs["json"]["messages"][1]["content"])["cues"][0]
+                             for c in post.call_args_list]
+            self.assertEqual((len(first["context"]), len(second["context"])), (6, 10))
+            self.assertIn("priorIssue", second)
+            self.assertFalse(results[1].get("incomplete", False))
+            self.assertEqual(choose_action([current], results, 100), ("manual", {1}))
+
+    def test_supported_retry_uses_the_correct_side_of_the_cue(self):
+        current = {**cue(1), "sourceText": "We should leave now", "targetText": "Vi borde stanna"}
+        for category, evidence in (("omission", "leave now"), ("mistranslation", "borde stanna")):
+            post = Mock(return_value=reply({**verdict(1, "retry_cue"), "category": category, "evidence": evidence}))
+            results = ReviewEvaluator(AISettings("http://mock", "model"), post, get=loaded()).assess([current], "en", "sv")
+            post.assert_called_once()
+            self.assertEqual(choose_action([current], results, 100), ("repair", {1}))
 
     def test_uncertain_second_pass_and_no_cache_shortcut(self):
         transport = Mock(side_effect=[reply(verdict(1, "uncertain")), reply(verdict(1, "retry_cue"))])
@@ -190,6 +240,22 @@ class DurableReviewTests(unittest.TestCase):
     def claim(self):
         self.assertTrue(self.store.enqueue_ai_review(self.plan["id"], "model", POLICY_VERSION, "auto"))
         return self.store.claim_ai_review("model", POLICY_VERSION, automatic=True)
+
+    def test_exact_hash_v3_approval_survives_v4_only_after_publication(self):
+        approval = {"cueNumber": 1, "findings": ["copied_source"]}
+        publication = self.store.record_publication(
+            target=self.target, candidate=self.candidate, candidate_hash=self.digest,
+            source_path=self.source, source_hash=self.source_hash, expected_target_hash=None,
+            payload={"operation": "ai_review", "aiModel": "model", "aiPolicy": "subtitle-review-v3",
+                     "validationFingerprint": "test", "aiApprovals": [approval]},
+        )
+        def findings(candidate_hash):
+            return self.store.ai_review_validation_findings(
+                self.target, self.source_hash, candidate_hash, "model", POLICY_VERSION, "test")
+        self.assertEqual(findings(self.digest), ())
+        self.store.finish_publication(publication, "published")
+        self.assertEqual(findings(self.digest), (approval,))
+        self.assertEqual(findings("different"), ())
 
     def test_legacy_backlog_checks_readability_and_stays_shadow(self):
         self.store.hold_retry_for_review(self.plan["id"], "end-of-cycle repair finished with quarantined")
