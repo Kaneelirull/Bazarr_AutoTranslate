@@ -110,7 +110,7 @@ class AIReviewRepositoryMixin:
             if model is not None:
                 db.execute("""UPDATE OR IGNORE ai_review_jobs SET policy=?, due_at=?
                     WHERE state='queued' AND intent='advisory' AND model=?
-                      AND policy IN ('subtitle-review-v1', 'subtitle-review-v2')""",
+                      AND policy IN ('subtitle-review-v1', 'subtitle-review-v2', 'subtitle-review-v3')""",
                            (policy, time.time(), model))
                 db.execute("""
                     UPDATE ai_review_jobs SET state='done', action='superseded'
@@ -300,9 +300,14 @@ class AIReviewRepositoryMixin:
         if not row:
             return ()
         payload = json.loads(row["payload_json"])
-        if (payload.get("aiModel"), payload.get("aiPolicy"), payload.get("validationFingerprint")) == (
-            model, policy, fingerprint
-        ):
+        # Completed publications retain the evidence that was valid when they were
+        # published. Pending publication still requires the current evaluator policy.
+        publication_policy = payload.get("aiPolicy")
+        known_history = policy == "subtitle-review-v4" and publication_policy in {
+            "subtitle-review-v1", "subtitle-review-v2", "subtitle-review-v3",
+        }
+        if (payload.get("aiModel") == model and payload.get("validationFingerprint") == fingerprint
+                and (publication_policy == policy or known_history)):
             return tuple(payload.get("aiApprovals", []))
         return ()
 
